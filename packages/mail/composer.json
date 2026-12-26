@@ -1,0 +1,65 @@
+{
+    "name": "axiomasoft/vaulter-mail",
+    "description": "Vaulter Mail — enterprise mail reader, RFC 5322/MIME .eml parser, Attachment-to-Drive receipt pipeline, and opt-in drafts for Vaulter.",
+    "type": "library",
+    "license": "proprietary",
+    "homepage": "https://github.com/axiomasoft/vaulter-mail",
+    "authors": [
+        {
+            "name": "Dmitry Vostrikov",
+            "email": "dv.vostrikov@gmail.com"
+        }
+    ],
+    "require": {
+        "axiomasoft/packman": "^0.1",
+        "axiomasoft/packman-plugins": "^0.1",
+        "axiomasoft/packman-schema": "^0.1",
+        "axiomasoft/vaulter-core": "^1.0",
+        "axiomasoft/vaulter-drive": "^1.0",
+        "axiomasoft/vaulter-media": "^1.0",
+        "ext-dom": "*",
+        "ext-libxml": "*",
+        "ext-mbstring": "*",
+        "illuminate/support": "^13.0",
+        "php": ">=8.5 <8.7"
+    },
+    "require-dev": {
+        "larastan/larastan": "^3.15",
+        "orchestra/testbench": "^11.3",
+        "pestphp/pest": "^5.2",
+        "phpstan/phpstan": "^2.3"
+    },
+    "autoload": {
+        "psr-4": {
+            "Vaulter\\Mail\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Vaulter\\Mail\\Tests\\": "tests/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Vaulter\\Mail\\VaulterMailServiceProvider"
+            ]
+        },
+        "packman": {
+            "profile": "laravel-package",
+            "layer": "L3",
+            "type": "capability"
+        },
+        "branch-alias": {
+            "dev-main": "1.0.x-dev"
+        }
+    },
+    "minimum-stability": "dev",
+    "prefer-stable": true,
+    "config": {
+        "sort-packages": true,
+        "allow-plugins": {
+            "pestphp/pest-plugin": true
+        }
+    }
+}
