@@ -1,4 +1,13 @@
-import { createHash } from 'node:crypto';
+import { defaultTreeAdapter, parse, type DefaultTreeAdapterTypes } from 'parse5';
+import {
+  computeSha256Hex,
+  decodeBase64Strict,
+  encodeBase64,
+  utf8ByteLength,
+  utf8Decode,
+} from './crypto.js';
+
+export { computeSha256Hex };
 
 export const MAIL_MODULE_ID = 'vaulter/mail';
 export const HTML_SOURCE_VIEWER_KEY = 'vaulter/html-source';
@@ -7,6 +16,7 @@ export const DEFAULT_MAX_HTML_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_MAX_HTML_NODES = 50_000;
 export const DEFAULT_MAX_HTML_DEPTH = 128;
+export const DEFAULT_MAX_INLINE_IMAGE_BYTES = 512 * 1024;
 
 export interface ExcludedMailConstruct {
   kind: string;
@@ -48,6 +58,7 @@ export interface SanitizeMailHtmlOptions {
   maxBytes?: number;
   maxNodes?: number;
   maxDepth?: number;
+  maxInlineImageBytes?: number;
   allowSafeInlineDataImages?: boolean;
 }
 
@@ -55,6 +66,7 @@ export interface AttachmentFormatProbe {
   filename: string;
   declaredMimeType: string;
   sniffedMimeType: string;
+  verifiedMimeType: string;
   signatureMatched: boolean;
   mimeMismatch: boolean;
   dangerousExecutable: boolean;
@@ -100,7 +112,7 @@ export interface OfficeHandoffPayload {
 }
 
 export function assertNonEmptyId(value: string, label: string): string {
-  if (typeof value !== 'string' || value.length === 0) {
+  if (typeof value !== 'string' || value.trim().length === 0) {
     throw new Error(`${label} must be a non-empty string`);
   }
   return value;
@@ -150,11 +162,7 @@ export function makeMailboxKey(accountId: string, mailboxId: string): string {
   return `mbx:v1:${JSON.stringify([accountId, mailboxId])}`;
 }
 
-export function computeSha256Hex(bytes: Uint8Array): string {
-  return createHash('sha256').update(bytes).digest('hex');
-}
-
-const ALLOWED_TAGS = new Set([
+const ALLOWED_TAGS = new Set<string>([
   'p',
   'div',
   'span',
@@ -191,15 +199,17 @@ const ALLOWED_TAGS = new Set([
   'img',
 ]);
 
-const SKIP_CONTENT_TAGS = new Set([
+const SKIP_CONTENT_TAGS = new Set<string>([
   'script',
   'style',
   'iframe',
   'frame',
+  'frameset',
   'object',
   'embed',
   'applet',
   'svg',
+  'math',
   'meta',
   'base',
   'link',
@@ -207,37 +217,69 @@ const SKIP_CONTENT_TAGS = new Set([
   'button',
   'select',
   'textarea',
+  'head',
+  'title',
+  'noscript',
+  'template',
+  'xmp',
+  'noembed',
+  'noframes',
+  'video',
+  'audio',
+  'picture',
+  'source',
+  'track',
+  'canvas',
+  'portal',
+  'dialog',
 ]);
 
-const FORBIDDEN_REASONS: Record<string, string> = {
-  script: 'Active scripts are excluded from restricted mail preview',
-  style: 'Custom stylesheets are excluded from restricted mail preview',
-  form: 'Interactive forms are excluded from restricted mail preview',
-  input: 'Form controls are excluded from restricted mail preview',
-  button: 'Interactive controls are excluded from restricted mail preview',
-  select: 'Form controls are excluded from restricted mail preview',
-  textarea: 'Form controls are excluded from restricted mail preview',
-  iframe: 'Nested frames are excluded from restricted mail preview',
-  frame: 'Nested frames are excluded from restricted mail preview',
-  object: 'Plugins are excluded from restricted mail preview',
-  embed: 'Plugins are excluded from restricted mail preview',
-  applet: 'Plugins are excluded from restricted mail preview',
-  svg: 'Inline SVG is excluded from restricted mail preview',
-  base: 'Base URL overrides are excluded from restricted mail preview',
-  meta: 'Meta/refresh directives are excluded from restricted mail preview',
-  link: 'External stylesheet and resource links are excluded from restricted mail preview',
-  a: 'Navigation links are stripped in restricted mail preview',
-};
+/**
+ * Map prevents Object.prototype lookup bugs (e.g. `<toString>`, `<constructor>`, `<__proto__>`).
+ */
+const FORBIDDEN_REASONS = new Map<string, string>([
+  ['script', 'Active scripts are excluded from restricted mail preview'],
+  ['style', 'Custom stylesheets are excluded from restricted mail preview'],
+  ['form', 'Interactive forms are excluded from restricted mail preview'],
+  ['input', 'Form controls are excluded from restricted mail preview'],
+  ['button', 'Interactive controls are excluded from restricted mail preview'],
+  ['select', 'Form controls are excluded from restricted mail preview'],
+  ['textarea', 'Form controls are excluded from restricted mail preview'],
+  ['iframe', 'Nested frames are excluded from restricted mail preview'],
+  ['frame', 'Nested frames are excluded from restricted mail preview'],
+  ['frameset', 'Nested frames are excluded from restricted mail preview'],
+  ['object', 'Plugins are excluded from restricted mail preview'],
+  ['embed', 'Plugins are excluded from restricted mail preview'],
+  ['applet', 'Plugins are excluded from restricted mail preview'],
+  ['svg', 'Inline SVG is excluded from restricted mail preview'],
+  ['math', 'MathML is excluded from restricted mail preview'],
+  ['base', 'Base URL overrides are excluded from restricted mail preview'],
+  ['meta', 'Meta/refresh directives are excluded from restricted mail preview'],
+  ['link', 'External stylesheet and resource links are excluded from restricted mail preview'],
+  ['title', 'Document title metadata is excluded from restricted mail preview'],
+  ['noscript', 'Noscript fallback markup is excluded from restricted mail preview'],
+  ['template', 'HTML templates are excluded from restricted mail preview'],
+  ['xmp', 'Raw text elements are excluded from restricted mail preview'],
+  ['noembed', 'Legacy embed fallbacks are excluded from restricted mail preview'],
+  ['noframes', 'Legacy frame fallbacks are excluded from restricted mail preview'],
+  ['video', 'Media elements are excluded from restricted mail preview'],
+  ['audio', 'Media elements are excluded from restricted mail preview'],
+  ['picture', 'Responsive picture elements are excluded from restricted mail preview'],
+  ['source', 'External media sources are excluded from restricted mail preview'],
+  ['a', 'Navigation links are stripped in restricted mail preview'],
+]);
 
-const VOID_TAGS = new Set(['br', 'hr', 'img', 'meta', 'link', 'base', 'input', 'embed']);
+const VOID_TAGS = new Set<string>(['br', 'hr', 'img']);
 
-const ALLOWED_ATTRS: Record<string, Set<string>> = {
-  img: new Set(['alt', 'src', 'width', 'height']),
-  th: new Set(['colspan', 'rowspan', 'scope']),
-  td: new Set(['colspan', 'rowspan']),
-};
+const ALLOWED_ATTRS = new Map<string, ReadonlySet<string>>([
+  ['img', new Set(['alt', 'src', 'width', 'height'])],
+  ['th', new Set(['colspan', 'rowspan', 'scope'])],
+  ['td', new Set(['colspan', 'rowspan'])],
+]);
 
-const SAFE_INLINE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/i;
+const SAFE_INLINE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$/i;
+const CSS_URL_RE = /url\s*\(\s*(['"]?)([^)'"]+)\1\s*\)/gi;
+const CSS_IMPORT_RE = /@import\s+(?:url\s*\(\s*)?(['"]?)([^)'";\s]+)\1/gi;
 
 function escapeHtml(value: string): string {
   return value
@@ -256,28 +298,242 @@ function isRemoteOrExternalUrl(raw: string): boolean {
   return /^(https?:|ftp:|cid:|\/\/)/i.test(trimmed);
 }
 
-interface HtmlNode {
-  tag: string;
-  attrs: Record<string, string>;
-  children: Array<HtmlNode | string>;
+function startsWithBytes(bytes: Uint8Array, prefix: readonly number[]): boolean {
+  if (bytes.byteLength < prefix.length) {
+    return false;
+  }
+  for (let i = 0; i < prefix.length; i++) {
+    if (bytes[i] !== prefix[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
-function parseMailAttributes(
-  rawAttrs: string,
+function isWebpBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 12 &&
+    startsWithBytes(bytes, [0x52, 0x49, 0x46, 0x46]) && // RIFF
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50 // WEBP
+  );
+}
+
+/**
+ * Validate a base64 `data:image/(png|jpeg|webp)` URI by size cap and actual raster magic bytes.
+ * Returns a canonically re-encoded data URI, or null if rejected (including any SVG/HTML payload).
+ */
+function validateSafeInlineDataImage(rawUrl: string, maxInlineImageBytes: number): string | null {
+  const match = SAFE_INLINE_DATA_IMAGE_RE.exec(rawUrl.trim());
+  if (!match) {
+    return null;
+  }
+  const declaredSubtype = match[1]!.toLowerCase();
+  const payload = match[2]!;
+  const decoded = decodeBase64Strict(payload, maxInlineImageBytes);
+  if (!decoded || decoded.byteLength === 0 || decoded.byteLength > maxInlineImageBytes) {
+    return null;
+  }
+
+  let verifiedSubtype: 'png' | 'jpeg' | 'webp' | null = null;
+  if (startsWithBytes(decoded, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
+    verifiedSubtype = 'png';
+  } else if (startsWithBytes(decoded, [0xff, 0xd8, 0xff])) {
+    verifiedSubtype = 'jpeg';
+  } else if (isWebpBytes(decoded)) {
+    verifiedSubtype = 'webp';
+  }
+
+  if (verifiedSubtype === null || verifiedSubtype !== declaredSubtype) {
+    return null;
+  }
+
+  return `data:image/${verifiedSubtype};base64,${encodeBase64(decoded)}`;
+}
+
+interface SanitizedElementNode {
+  tag: string;
+  attrs: Map<string, string>;
+  children: Array<SanitizedElementNode | string>;
+}
+
+function inspectExternalTrackersOnElement(
+  el: DefaultTreeAdapterTypes.Element,
+  path: string,
+  blockedRemoteImages: BlockedRemoteImage[],
+  excluded: ExcludedMailConstruct[],
+  recordNonTrackerExclusions: boolean,
+): void {
+  const tag = el.tagName.toLowerCase();
+  for (const attr of el.attrs) {
+    const name = attr.name.toLowerCase();
+    const value = attr.value;
+
+    if (name.startsWith('on')) {
+      if (recordNonTrackerExclusions) {
+        excluded.push({
+          kind: `attr:${name}`,
+          reason: 'Event handler attributes are excluded from restricted mail preview',
+          path: `${path}@${name}`,
+        });
+      }
+      continue;
+    }
+
+    if (name === 'style') {
+      CSS_URL_RE.lastIndex = 0;
+      let cssMatch: RegExpExecArray | null;
+      let foundCssUrl = false;
+      while ((cssMatch = CSS_URL_RE.exec(value)) !== null) {
+        foundCssUrl = true;
+        blockedRemoteImages.push({
+          url: cssMatch[2]!.trim(),
+          attr: 'style',
+          path: `${path}@style`,
+          reason: 'Inline CSS url() resource loading is blocked in mail preview',
+        });
+      }
+      if (!foundCssUrl && /url\s*\(/i.test(value)) {
+        blockedRemoteImages.push({
+          url: value,
+          attr: 'style',
+          path: `${path}@style`,
+          reason: 'Inline CSS url() resource loading is blocked in mail preview',
+        });
+      }
+      if (recordNonTrackerExclusions) {
+        excluded.push({
+          kind: 'attr:style',
+          reason: 'Inline styles are excluded from restricted mail preview',
+          path: `${path}@style`,
+        });
+      }
+      continue;
+    }
+
+    if (name === 'srcset' || name === 'background' || name === 'poster') {
+      if (value.trim() !== '') {
+        blockedRemoteImages.push({
+          url: value,
+          attr: name,
+          path: `${path}@${name}`,
+          reason: `External resource attribute "${name}" is blocked in mail preview`,
+        });
+      }
+      if (recordNonTrackerExclusions) {
+        excluded.push({
+          kind: `attr:${name}`,
+          reason: 'External media attributes are excluded from restricted mail preview',
+          path: `${path}@${name}`,
+        });
+      }
+      continue;
+    }
+
+    if (name === 'action' || name === 'formaction') {
+      if (recordNonTrackerExclusions) {
+        excluded.push({
+          kind: `attr:${name}`,
+          reason: 'Navigation and submission attributes are excluded from restricted mail preview',
+          path: `${path}@${name}`,
+        });
+      }
+      continue;
+    }
+
+    if (
+      tag !== 'img' &&
+      (name === 'src' || name === 'href' || name === 'xlink:href' || name === 'data' || name === 'ping')
+    ) {
+      if (
+        (tag === 'link' ||
+          tag === 'source' ||
+          tag === 'video' ||
+          tag === 'audio' ||
+          tag === 'iframe' ||
+          tag === 'frame' ||
+          tag === 'embed' ||
+          tag === 'object' ||
+          tag === 'input' ||
+          tag === 'image' ||
+          tag === 'feimage') &&
+        isRemoteOrExternalUrl(value)
+      ) {
+        blockedRemoteImages.push({
+          url: value.trim(),
+          attr: name,
+          path: `${path}@${name}`,
+          reason: `External resource reference on <${tag}> is blocked in mail preview`,
+        });
+      }
+      if (recordNonTrackerExclusions && name === 'href') {
+        excluded.push({
+          kind: `attr:${name}`,
+          reason: 'Navigation and submission attributes are excluded from restricted mail preview',
+          path: `${path}@${name}`,
+        });
+      }
+    }
+  }
+
+  if (tag === 'style') {
+    const cssText = collectRawText(el);
+    CSS_URL_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = CSS_URL_RE.exec(cssText)) !== null) {
+      const target = m[2]!.trim();
+      if (target !== '') {
+        blockedRemoteImages.push({
+          url: target,
+          attr: 'style-body',
+          path: `${path}#text`,
+          reason: 'Stylesheet url() resource loading is blocked in mail preview',
+        });
+      }
+    }
+    CSS_IMPORT_RE.lastIndex = 0;
+    while ((m = CSS_IMPORT_RE.exec(cssText)) !== null) {
+      const target = m[2]!.trim();
+      if (target !== '') {
+        blockedRemoteImages.push({
+          url: target,
+          attr: 'style-import',
+          path: `${path}#text`,
+          reason: 'Stylesheet @import loading is blocked in mail preview',
+        });
+      }
+    }
+  }
+}
+
+function collectRawText(node: DefaultTreeAdapterTypes.ParentNode): string {
+  const parts: string[] = [];
+  for (const child of node.childNodes) {
+    if (defaultTreeAdapter.isTextNode(child)) {
+      parts.push(child.value);
+    }
+  }
+  return parts.join('');
+}
+
+function sanitizeAllowedElementAttributes(
+  el: DefaultTreeAdapterTypes.Element,
   tag: string,
   path: string,
   excluded: ExcludedMailConstruct[],
   blockedRemoteImages: BlockedRemoteImage[],
   allowSafeInlineDataImages: boolean,
-): Record<string, string> {
-  const attrs: Record<string, string> = {};
-  const attrRegex =
-    /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-  let match: RegExpExecArray | null;
+  maxInlineImageBytes: number,
+  state: { emittedSafeInlineImage: boolean },
+): Map<string, string> {
+  const attrs = new Map<string, string>();
+  const allowedForTag = ALLOWED_ATTRS.get(tag);
 
-  while ((match = attrRegex.exec(rawAttrs)) !== null) {
-    const name = match[1].toLowerCase();
-    const value = match[2] ?? match[3] ?? match[4] ?? '';
+  for (const attr of el.attrs) {
+    const name = attr.name.toLowerCase();
+    const value = attr.value;
 
     if (name.startsWith('on')) {
       excluded.push({
@@ -289,7 +545,19 @@ function parseMailAttributes(
     }
 
     if (name === 'style') {
-      if (/url\s*\(/i.test(value)) {
+      CSS_URL_RE.lastIndex = 0;
+      let cssMatch: RegExpExecArray | null;
+      let foundUrl = false;
+      while ((cssMatch = CSS_URL_RE.exec(value)) !== null) {
+        foundUrl = true;
+        blockedRemoteImages.push({
+          url: cssMatch[2]!.trim(),
+          attr: 'style',
+          path: `${path}@style`,
+          reason: 'Inline CSS url() resource loading is blocked in mail preview',
+        });
+      }
+      if (!foundUrl && /url\s*\(/i.test(value)) {
         blockedRemoteImages.push({
           url: value,
           attr: 'style',
@@ -306,12 +574,14 @@ function parseMailAttributes(
     }
 
     if (name === 'srcset' || name === 'background' || name === 'poster') {
-      blockedRemoteImages.push({
-        url: value,
-        attr: name,
-        path: `${path}@${name}`,
-        reason: `External resource attribute "${name}" is blocked in mail preview`,
-      });
+      if (value.trim() !== '') {
+        blockedRemoteImages.push({
+          url: value,
+          attr: name,
+          path: `${path}@${name}`,
+          reason: `External resource attribute "${name}" is blocked in mail preview`,
+        });
+      }
       excluded.push({
         kind: `attr:${name}`,
         reason: 'External media attributes are excluded from restricted mail preview',
@@ -330,9 +600,13 @@ function parseMailAttributes(
     }
 
     if (tag === 'img' && name === 'src') {
-      if (allowSafeInlineDataImages && SAFE_INLINE_DATA_IMAGE_RE.test(value.trim())) {
-        attrs.src = value.trim();
-        continue;
+      if (allowSafeInlineDataImages) {
+        const canonical = validateSafeInlineDataImage(value, maxInlineImageBytes);
+        if (canonical !== null) {
+          attrs.set('src', canonical);
+          state.emittedSafeInlineImage = true;
+          continue;
+        }
       }
       blockedRemoteImages.push({
         url: value,
@@ -350,28 +624,34 @@ function parseMailAttributes(
       continue;
     }
 
-    const allowedForTag = ALLOWED_ATTRS[tag];
     if (allowedForTag && allowedForTag.has(name)) {
-      if ((name === 'width' || name === 'height' || name === 'colspan' || name === 'rowspan') && !/^\d{1,5}$/.test(value)) {
+      if (
+        (name === 'width' || name === 'height' || name === 'colspan' || name === 'rowspan') &&
+        !/^\d{1,5}$/.test(value.trim())
+      ) {
         continue;
       }
-      attrs[name] = value;
+      if (name === 'scope' && !/^(row|col|rowgroup|colgroup)$/i.test(value.trim())) {
+        continue;
+      }
+      attrs.set(name, value);
     }
   }
 
   return attrs;
 }
 
-function renderHtmlNodes(nodes: Array<HtmlNode | string>): string {
+function renderHtmlNodes(nodes: Array<SanitizedElementNode | string>): string {
   const parts: string[] = [];
   for (const node of nodes) {
     if (typeof node === 'string') {
       parts.push(escapeHtml(node));
       continue;
     }
-    const attrStr = Object.entries(node.attrs)
-      .map(([key, val]) => ` ${key}="${escapeHtml(val)}"`)
-      .join('');
+    let attrStr = '';
+    for (const [key, val] of node.attrs.entries()) {
+      attrStr += ` ${key}="${escapeHtml(val)}"`;
+    }
     if (VOID_TAGS.has(node.tag)) {
       parts.push(`<${node.tag}${attrStr}>`);
     } else {
@@ -381,7 +661,7 @@ function renderHtmlNodes(nodes: Array<HtmlNode | string>): string {
   return parts.join('');
 }
 
-function renderPlainText(nodes: Array<HtmlNode | string>): string {
+function renderPlainText(nodes: Array<SanitizedElementNode | string>): string {
   const parts: string[] = [];
   for (const node of nodes) {
     if (typeof node === 'string') {
@@ -406,9 +686,25 @@ function renderPlainText(nodes: Array<HtmlNode | string>): string {
   return parts.join('').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+function buildStrictCsp(emittedSafeInlineImage: boolean): string {
+  if (emittedSafeInlineImage) {
+    return "default-src 'none'; script-src 'none'; style-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; img-src data:;";
+  }
+  return "default-src 'none'; script-src 'none'; style-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; img-src 'none';";
+}
+
 /**
- * Sanitize an HTML mail body for restricted HT01 (`vaulter/html-source`) static rendering.
- * Remote images, scripts, styles, forms, iframes, SVGs, and event handlers are always blocked.
+ * Sanitize an HTML mail body using the WHATWG HTML5 `parse5` parser for restricted
+ * HT01 (`vaulter/html-source`) static rendering.
+ *
+ * Security guarantees:
+ * - Handles `>` inside quoted attributes, `<img/src=...>`, unclosed comments, `<!DOCTYPE>`,
+ *   and Outlook conditional comments via spec-compliant HTML5 parsing.
+ * - Inspects external tracker URLs on ALL tags before stripping them.
+ * - Decodes HTML entities once during parsing and escapes once on output (no double-escaping).
+ * - Blocks scripts, styles, forms, iframes, SVGs, MathML, templates, media tags, and event handlers.
+ * - When `allowSafeInlineDataImages` is true, validates decoded byte length + raster magic bytes
+ *   (PNG/JPEG/WebP only; never SVG) and emits `img-src 'none'` if no verified inline image exists.
  */
 export function sanitizeMailHtml(
   rawHtml: string,
@@ -417,14 +713,13 @@ export function sanitizeMailHtml(
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_HTML_BYTES;
   const maxNodes = options.maxNodes ?? DEFAULT_MAX_HTML_NODES;
   const maxDepth = options.maxDepth ?? DEFAULT_MAX_HTML_DEPTH;
+  const maxInlineImageBytes = options.maxInlineImageBytes ?? DEFAULT_MAX_INLINE_IMAGE_BYTES;
   const allowSafeInlineDataImages = options.allowSafeInlineDataImages === true;
 
-  const byteLength = Buffer.byteLength(rawHtml, 'utf8');
-  const csp = allowSafeInlineDataImages
-    ? "default-src 'none'; img-src data:;"
-    : "default-src 'none'; img-src 'none';";
+  const byteLength = utf8ByteLength(rawHtml);
 
   if (byteLength > maxBytes) {
+    const csp = buildStrictCsp(false);
     const excluded: ExcludedMailConstruct[] = [
       {
         kind: 'budget:bytes',
@@ -456,110 +751,183 @@ export function sanitizeMailHtml(
 
   const excluded: ExcludedMailConstruct[] = [];
   const blockedRemoteImages: BlockedRemoteImage[] = [];
-  const root: HtmlNode = { tag: '#root', attrs: {}, children: [] };
-  const stack: Array<{ tag: string; node: HtmlNode; path: string; skip: boolean }> = [
-    { tag: '#root', node: root, path: '/', skip: false },
-  ];
+  const root: SanitizedElementNode = { tag: '#root', attrs: new Map(), children: [] };
+  const state = {
+    nodeCount: 0,
+    exceededBudget: false,
+    emittedSafeInlineImage: false,
+  };
 
-  let nodeCount = 0;
-  let exceededBudget = false;
+  const doc = parse(rawHtml);
 
-  const tokenRegex =
-    /<!--[\s\S]*?-->|<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>|<([a-zA-Z][a-zA-Z0-9-]*)(\s[^>]*?)?(\/?)>|([^<]+)/g;
-  let match: RegExpExecArray | null;
+  const scanSkippedSubtreeForTrackers = (
+    node: DefaultTreeAdapterTypes.Node,
+    path: string,
+    depth: number,
+  ): void => {
+    if (state.exceededBudget) {
+      return;
+    }
+    if (depth > maxDepth || state.nodeCount >= maxNodes) {
+      state.exceededBudget = true;
+      return;
+    }
+    if (!defaultTreeAdapter.isElementNode(node)) {
+      return;
+    }
+    state.nodeCount++;
+    inspectExternalTrackersOnElement(node, path, blockedRemoteImages, excluded, false);
+    const childNodes = node.childNodes;
+    for (let i = 0; i < childNodes.length; i++) {
+      const child = childNodes[i]!;
+      if (defaultTreeAdapter.isElementNode(child)) {
+        scanSkippedSubtreeForTrackers(
+          child,
+          `${path}/${child.tagName.toLowerCase()}[${i}]`,
+          depth + 1,
+        );
+      }
+    }
+  };
 
-  while ((match = tokenRegex.exec(rawHtml)) !== null) {
-    if (nodeCount >= maxNodes) {
-      exceededBudget = true;
-      break;
+  const walk = (
+    node: DefaultTreeAdapterTypes.Node,
+    outParent: SanitizedElementNode,
+    path: string,
+    depth: number,
+    inHead: boolean,
+  ): void => {
+    if (state.exceededBudget) {
+      return;
+    }
+    if (depth > maxDepth) {
+      state.exceededBudget = true;
+      return;
+    }
+    if (state.nodeCount >= maxNodes) {
+      state.exceededBudget = true;
+      return;
     }
 
-    const closingTag = match[1]?.toLowerCase();
-    const openingTag = match[2]?.toLowerCase();
-    const rawAttrs = match[3] ?? '';
-    const selfClosing = match[4] === '/';
-    const text = match[5];
-
-    if (closingTag) {
-      for (let i = stack.length - 1; i > 0; i--) {
-        if (stack[i].tag === closingTag) {
-          stack.length = i;
-          break;
-        }
-      }
-      continue;
+    if (defaultTreeAdapter.isCommentNode(node) || defaultTreeAdapter.isDocumentTypeNode(node)) {
+      return;
     }
 
-    if (openingTag) {
-      const parent = stack[stack.length - 1];
-      if (stack.length > maxDepth) {
-        exceededBudget = true;
-        break;
+    if (defaultTreeAdapter.isTextNode(node)) {
+      if (!inHead && node.value.length > 0) {
+        outParent.children.push(node.value);
+        state.nodeCount++;
       }
+      return;
+    }
 
-      const path = `${parent.path}${openingTag}[${parent.node.children.length}]`;
+    if (!defaultTreeAdapter.isElementNode(node)) {
+      return;
+    }
 
-      if (parent.skip) {
-        if (!VOID_TAGS.has(openingTag) && !selfClosing) {
-          stack.push({
-            tag: openingTag,
-            node: { tag: openingTag, attrs: {}, children: [] },
-            path,
-            skip: true,
+    const tag = node.tagName.toLowerCase();
+
+    // Structural document wrappers produced by HTML5 parser.
+    if (tag === 'html') {
+      inspectExternalTrackersOnElement(node, '/html', blockedRemoteImages, excluded, true);
+      for (const child of node.childNodes) {
+        walk(child, outParent, '/', depth, false);
+      }
+      return;
+    }
+
+    if (tag === 'head') {
+      inspectExternalTrackersOnElement(node, '/head', blockedRemoteImages, excluded, true);
+      for (let i = 0; i < node.childNodes.length; i++) {
+        const child = node.childNodes[i]!;
+        if (defaultTreeAdapter.isElementNode(child)) {
+          const childTag = child.tagName.toLowerCase();
+          const childPath = `/head/${childTag}[${i}]`;
+          const reason =
+            FORBIDDEN_REASONS.get(childTag) ??
+            `Head element <${childTag}> excluded from restricted mail preview`;
+          excluded.push({
+            kind: `tag:${childTag}`,
+            reason,
+            path: childPath,
           });
+          scanSkippedSubtreeForTrackers(child, childPath, depth + 1);
         }
-        continue;
       }
-
-      if (!ALLOWED_TAGS.has(openingTag)) {
-        const reason =
-          FORBIDDEN_REASONS[openingTag] ??
-          `Unsupported element <${openingTag}> excluded from restricted mail preview`;
-        excluded.push({
-          kind: `tag:${openingTag}`,
-          reason,
-          path,
-        });
-        if (!VOID_TAGS.has(openingTag) && !selfClosing) {
-          const skipContent = SKIP_CONTENT_TAGS.has(openingTag);
-          stack.push({
-            tag: openingTag,
-            // Preserve safe inner text for non-skipped disallowed wrappers like <a> and <form>.
-            node: skipContent ? { tag: openingTag, attrs: {}, children: [] } : parent.node,
-            path,
-            skip: skipContent,
-          });
-        }
-        continue;
-      }
-
-      const attrs = parseMailAttributes(
-        rawAttrs,
-        openingTag,
-        path,
-        excluded,
-        blockedRemoteImages,
-        allowSafeInlineDataImages,
-      );
-      const node: HtmlNode = { tag: openingTag, attrs, children: [] };
-      parent.node.children.push(node);
-      nodeCount++;
-
-      if (!VOID_TAGS.has(openingTag) && !selfClosing) {
-        stack.push({ tag: openingTag, node, path, skip: false });
-      }
-      continue;
+      return;
     }
 
-    if (text !== undefined) {
-      const parent = stack[stack.length - 1];
-      if (!parent.skip && text.length > 0) {
-        parent.node.children.push(text);
-        nodeCount++;
+    if (tag === 'body') {
+      inspectExternalTrackersOnElement(node, '/body', blockedRemoteImages, excluded, true);
+      for (const child of node.childNodes) {
+        walk(child, outParent, '/', depth, false);
+      }
+      return;
+    }
+
+    const childPath = `${path}${tag}[${outParent.children.length}]`;
+
+    if (!ALLOWED_TAGS.has(tag)) {
+      const reason =
+        FORBIDDEN_REASONS.get(tag) ??
+        `Unsupported element <${tag}> excluded from restricted mail preview`;
+      excluded.push({
+        kind: `tag:${tag}`,
+        reason,
+        path: childPath,
+      });
+
+      // Always inspect attributes/trackers BEFORE stripping the element.
+      inspectExternalTrackersOnElement(node, childPath, blockedRemoteImages, excluded, true);
+
+      if (SKIP_CONTENT_TAGS.has(tag)) {
+        // Still inspect descendant tags for blocked remote trackers, but never emit text or markup.
+        for (let i = 0; i < node.childNodes.length; i++) {
+          const child = node.childNodes[i]!;
+          if (defaultTreeAdapter.isElementNode(child)) {
+            scanSkippedSubtreeForTrackers(
+              child,
+              `${childPath}/${child.tagName.toLowerCase()}[${i}]`,
+              depth + 1,
+            );
+          }
+        }
+        return;
+      }
+
+      // Preserve safe inner text/elements for harmless wrappers (e.g., <a>, <form>, <font>, <center>, <section>).
+      for (const child of node.childNodes) {
+        walk(child, outParent, `${childPath}/`, depth + 1, inHead);
+      }
+      return;
+    }
+
+    const attrs = sanitizeAllowedElementAttributes(
+      node,
+      tag,
+      childPath,
+      excluded,
+      blockedRemoteImages,
+      allowSafeInlineDataImages,
+      maxInlineImageBytes,
+      state,
+    );
+    const outNode: SanitizedElementNode = { tag, attrs, children: [] };
+    outParent.children.push(outNode);
+    state.nodeCount++;
+
+    if (!VOID_TAGS.has(tag)) {
+      for (const child of node.childNodes) {
+        walk(child, outNode, `${childPath}/`, depth + 1, inHead);
       }
     }
+  };
+
+  for (const child of doc.childNodes) {
+    walk(child, root, '/', 1, false);
   }
 
+  const csp = buildStrictCsp(state.emittedSafeInlineImage);
   const html = renderHtmlNodes(root.children);
   const plainText = renderPlainText(root.children);
   const srcDoc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}"></head><body>${html}</body></html>`;
@@ -569,7 +937,7 @@ export function sanitizeMailHtml(
     plainText,
     blockedRemoteImages,
     excluded,
-    exceededBudget,
+    exceededBudget: state.exceededBudget,
     viewerHandoff: {
       viewerKey: HTML_SOURCE_VIEWER_KEY,
       mode: 'restricted-static',
@@ -581,12 +949,12 @@ export function sanitizeMailHtml(
       allowNetwork: false,
       csp,
       srcDoc,
-      exceededBudget,
+      exceededBudget: state.exceededBudget,
     },
   };
 }
 
-const DANGEROUS_EXTENSIONS = new Set([
+export const DANGEROUS_EXTENSIONS: ReadonlySet<string> = new Set([
   '.exe',
   '.dll',
   '.bat',
@@ -596,28 +964,87 @@ const DANGEROUS_EXTENSIONS = new Set([
   '.scr',
   '.ps1',
   '.sh',
+  '.bash',
+  '.zsh',
   '.js',
+  '.mjs',
+  '.cjs',
+  '.jse',
   '.vbs',
+  '.vbe',
+  '.wsf',
+  '.wsh',
+  '.hta',
+  '.jar',
+  '.lnk',
+  '.pif',
+  '.reg',
+  '.docm',
+  '.xlsm',
+  '.pptm',
+  '.dotm',
+  '.xltm',
+  '.potm',
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.svg',
+  '.svgz',
+  '.app',
+  '.dmg',
+  '.pkg',
+  '.elf',
+  '.so',
+  '.dylib',
 ]);
 
-function getExtension(filename: string): string {
-  const dot = filename.lastIndexOf('.');
-  if (dot < 0) {
+export function getFilenameExtension(filename: string): string {
+  const trimmed = filename.trim();
+  const dot = trimmed.lastIndexOf('.');
+  if (dot <= 0) {
     return '';
   }
-  return filename.slice(dot).toLowerCase();
+  return trimmed.slice(dot).toLowerCase();
 }
 
-function startsWithBytes(bytes: Uint8Array, prefix: number[]): boolean {
-  if (bytes.length < prefix.length) {
-    return false;
+/**
+ * Sanitize and validate a target filename before committing to Drive.
+ * Strips ASCII control characters, Unicode BiDi override characters, path separators,
+ * and rejects traversal (`..`), empty names, overly long names, or dangerous extensions.
+ */
+export function sanitizeTargetFilename(rawFilename: string): {
+  filename: string;
+  valid: boolean;
+  reason: string | null;
+} {
+  if (typeof rawFilename !== 'string') {
+    return { filename: '', valid: false, reason: 'Filename must be a string' };
   }
-  for (let i = 0; i < prefix.length; i++) {
-    if (bytes[i] !== prefix[i]) {
-      return false;
-    }
+
+  // Reject path separators or parent traversal explicitly before normalizing.
+  if (rawFilename.includes('/') || rawFilename.includes('\\') || rawFilename.includes('\0')) {
+    return { filename: '', valid: false, reason: 'Filename must not contain path separators or null bytes' };
   }
-  return true;
+
+  // Strip control chars (0x00-0x1F, 0x7F) and BiDi spoofing overrides (U+202A..202E, U+2066..2069).
+  const cleaned = rawFilename
+    .replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '')
+    .trim();
+
+  if (cleaned === '' || cleaned === '.' || cleaned === '..' || cleaned.includes('..')) {
+    return { filename: '', valid: false, reason: 'Filename contains invalid traversal or is empty' };
+  }
+
+  if (cleaned.length > 255) {
+    return { filename: '', valid: false, reason: 'Filename exceeds 255 character limit' };
+  }
+
+  const ext = getFilenameExtension(cleaned);
+  if (ext !== '' && DANGEROUS_EXTENSIONS.has(ext)) {
+    return { filename: cleaned, valid: false, reason: `Dangerous attachment extension blocked (${ext})` };
+  }
+
+  return { filename: cleaned, valid: true, reason: null };
 }
 
 function sniffMimeFromBytes(bytes: Uint8Array): string {
@@ -640,8 +1067,16 @@ function sniffMimeFromBytes(bytes: Uint8Array): string {
   ) {
     return 'image/gif';
   }
-  // ZIP
-  if (startsWithBytes(bytes, [0x50, 0x4b, 0x03, 0x04])) {
+  // WebP
+  if (isWebpBytes(bytes)) {
+    return 'image/webp';
+  }
+  // ZIP (local file header, empty archive, or spanned archive)
+  if (
+    startsWithBytes(bytes, [0x50, 0x4b, 0x03, 0x04]) ||
+    startsWithBytes(bytes, [0x50, 0x4b, 0x05, 0x06]) ||
+    startsWithBytes(bytes, [0x50, 0x4b, 0x07, 0x08])
+  ) {
     return 'application/zip';
   }
   // ELF executable
@@ -652,45 +1087,102 @@ function sniffMimeFromBytes(bytes: Uint8Array): string {
   if (startsWithBytes(bytes, [0x4d, 0x5a])) {
     return 'application/x-msdownload';
   }
+  // Mach-O 32/64-bit & Universal/Fat binaries
+  if (
+    startsWithBytes(bytes, [0xfe, 0xed, 0xfa, 0xce]) ||
+    startsWithBytes(bytes, [0xfe, 0xed, 0xfa, 0xcf]) ||
+    startsWithBytes(bytes, [0xce, 0xfa, 0xed, 0xfe]) ||
+    startsWithBytes(bytes, [0xcf, 0xfa, 0xed, 0xfe]) ||
+    startsWithBytes(bytes, [0xca, 0xfe, 0xba, 0xbe]) ||
+    startsWithBytes(bytes, [0xbe, 0xba, 0xfe, 0xca])
+  ) {
+    return 'application/x-mach-binary';
+  }
+  // Windows Shell Link (.lnk)
+  if (startsWithBytes(bytes, [0x4c, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00])) {
+    return 'application/x-ms-shortcut';
+  }
   // Shebang script (#!)
   if (startsWithBytes(bytes, [0x23, 0x21])) {
     return 'text/x-shellscript';
   }
-  const head = Buffer.from(bytes.subarray(0, 64)).toString('utf8').trimStart().toLowerCase();
-  if (head.startsWith('<!doctype html') || head.startsWith('<html') || head.startsWith('<script')) {
-    return 'text/html';
+
+  const head = utf8Decode(bytes.subarray(0, 512)).trimStart().toLowerCase();
+  if (
+    head.startsWith('<svg') ||
+    (head.startsWith('<?xml') && /<svg[\s>]/i.test(head))
+  ) {
+    return 'image/svg+xml';
   }
-  if (head.startsWith('%pdf-') === false && bytes.length > 0) {
-    return 'application/octet-stream';
+  if (
+    head.startsWith('<!doctype html') ||
+    head.startsWith('<html') ||
+    head.startsWith('<script') ||
+    head.startsWith('<head') ||
+    head.startsWith('<body') ||
+    head.startsWith('<iframe') ||
+    head.startsWith('<object')
+  ) {
+    return 'text/html';
   }
   return 'application/octet-stream';
 }
 
-const EXECUTABLE_MIMES = new Set([
+const DANGEROUS_MIMES: ReadonlySet<string> = new Set([
   'application/x-elf',
   'application/x-msdownload',
   'application/x-dosexec',
+  'application/x-mach-binary',
+  'application/x-executable',
+  'application/x-sharedlib',
+  'application/x-ms-shortcut',
+  'application/hta',
+  'application/java-archive',
   'text/x-shellscript',
+  'application/x-sh',
   'application/javascript',
   'text/javascript',
+  'application/ecmascript',
+  'text/html',
+  'application/xhtml+xml',
+  'image/svg+xml',
+  'application/vnd.ms-word.document.macroenabled.12',
+  'application/vnd.ms-excel.sheet.macroenabled.12',
+  'application/vnd.ms-powerpoint.presentation.macroenabled.12',
+]);
+
+const SAFE_ZIP_BASED_OOXML_MIMES: ReadonlySet<string> = new Set([
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+]);
+
+const SAFE_TEXT_DECLARED_MIMES: ReadonlySet<string> = new Set([
+  'text/plain',
+  'text/csv',
+  'text/markdown',
+  'application/json',
+  'message/rfc822',
+  'application/octet-stream',
 ]);
 
 /**
- * Probe attachment format by magic bytes and extension.
- * Per composition.md, MIME/signature mismatches fall back safely and never blindly trust declared headers.
+ * Probe attachment format by magic bytes, declared MIME, and extension.
+ * Blocks executables, HTML/SVG active content, macro Office documents, and spoofed MIME types.
+ * Produces `verifiedMimeType` for downstream Drive commits so raw declared MIME is never blindly trusted.
  */
 export function probeAttachmentFormat(
   filename: string,
   declaredMimeType: string,
   bytes: Uint8Array,
 ): AttachmentFormatProbe {
-  const normalizedDeclared = declaredMimeType.split(';')[0].trim().toLowerCase();
+  const normalizedDeclared = declaredMimeType.split(';')[0]!.trim().toLowerCase();
   const sniffed = sniffMimeFromBytes(bytes);
-  const ext = getExtension(filename);
+  const ext = getFilenameExtension(filename);
 
   const dangerousExecutable =
-    EXECUTABLE_MIMES.has(sniffed) ||
-    EXECUTABLE_MIMES.has(normalizedDeclared) ||
+    DANGEROUS_MIMES.has(sniffed) ||
+    DANGEROUS_MIMES.has(normalizedDeclared) ||
     DANGEROUS_EXTENSIONS.has(ext);
 
   const pdfDeclaredOrExt = normalizedDeclared === 'application/pdf' || ext === '.pdf';
@@ -708,21 +1200,32 @@ export function probeAttachmentFormat(
   } else if (
     (normalizedDeclared === 'image/png' ||
       normalizedDeclared === 'image/jpeg' ||
-      normalizedDeclared === 'image/gif') &&
+      normalizedDeclared === 'image/gif' ||
+      normalizedDeclared === 'image/webp') &&
     sniffed !== normalizedDeclared
   ) {
     mimeMismatch = true;
     reason = `Declared image MIME (${normalizedDeclared}) does not match magic bytes (${sniffed})`;
   } else if (
     (normalizedDeclared.startsWith('text/plain') || normalizedDeclared === 'application/pdf') &&
-    sniffed === 'text/html'
+    (sniffed === 'text/html' || sniffed === 'image/svg+xml')
   ) {
     mimeMismatch = true;
-    reason = `Declared MIME (${normalizedDeclared}) conflicts with HTML content signature`;
+    reason = `Declared MIME (${normalizedDeclared}) conflicts with active content signature (${sniffed})`;
+  } else if (SAFE_ZIP_BASED_OOXML_MIMES.has(normalizedDeclared) && sniffed !== 'application/zip') {
+    mimeMismatch = true;
+    reason = `Declared OOXML MIME (${normalizedDeclared}) does not match ZIP container signature (${sniffed})`;
   }
 
   if (dangerousExecutable && reason === null) {
-    reason = `Executable attachment type blocked (${ext || sniffed})`;
+    reason = `Dangerous attachment type blocked (${ext || sniffed || normalizedDeclared})`;
+  }
+
+  let verifiedMimeType = sniffed;
+  if (sniffed === 'application/zip' && SAFE_ZIP_BASED_OOXML_MIMES.has(normalizedDeclared) && !dangerousExecutable) {
+    verifiedMimeType = normalizedDeclared;
+  } else if (sniffed === 'application/octet-stream' && SAFE_TEXT_DECLARED_MIMES.has(normalizedDeclared)) {
+    verifiedMimeType = normalizedDeclared;
   }
 
   const canOpenInPdfViewer =
@@ -732,6 +1235,7 @@ export function probeAttachmentFormat(
     filename,
     declaredMimeType: normalizedDeclared,
     sniffedMimeType: sniffed,
+    verifiedMimeType,
     signatureMatched: !mimeMismatch,
     mimeMismatch,
     dangerousExecutable,

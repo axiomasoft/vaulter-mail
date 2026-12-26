@@ -4,17 +4,19 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
     "declaration": true,
     "noEmit": true,
     "resolveJsonModule": true,
-    "isolatedModules": true,
-    "allowImportingTsExtensions": true
+    "isolatedModules": true
   },
   "include": [
-    "packages/*/src/**/*.ts",
-    "packages/*/src/**/*.vue",
+    "packages/runtime/src/**/*.ts",
     "tests/**/*.ts"
   ]
 }

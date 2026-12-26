@@ -1,6 +1,46 @@
-node_modules/
-dist/
-coverage/
-test-results/
-.DS_Store
+# PHP
+/vendor/
+/packages/*/vendor/
+/composer.lock
+/.phpunit.cache/
+/.phpunit.result.cache
+/build/
+
+# Node
+/node_modules/
+/packages/*/node_modules/
+/dist/
+/packages/*/dist/
+/test-results/
 *.log
+
+# Env / OS
+.env
+.env.*
+!/.env.example
+.DS_Store
+__pycache__/
+
+# Coverage
+/coverage/
+/coverage.xml
+/clover.xml
+
+# AI agent and tool configuration
+.claude/
+.cursor/
+.codex/
+.agents/
+.grok/
+.gemini/
+.serena/
+.windsurf/
+.aider*
+.continue/
+.mcp.json
+.mcp.json.*
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+GEMINI.md
+*.last

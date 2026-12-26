@@ -1,0 +1,471 @@
+openapi: 3.1.0
+info:
+  title: Vaulter Mail API
+  version: "1.0.0"
+  description: >
+    Enterprise mail reader, RFC 5322/MIME .eml parser, Attachment-to-Drive receipt pipeline,
+    and opt-in human-confirmed drafts/send outbox for Vaulter Office.
+servers:
+  - url: /api/vaulter-mail/v1
+paths:
+  /accounts:
+    get:
+      operationId: vaulter.mail.v1.accounts.index
+      summary: List mail accounts scoped to the caller tenant and workspace (never returns secret_ref)
+      responses:
+        "200":
+          description: Mail account collection
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/PublicMailAccount"
+        "401":
+          $ref: "#/components/responses/Problem"
+    post:
+      operationId: vaulter.mail.v1.accounts.store
+      summary: Register a mail account with a host-opaque secret_ref (never echoed back)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [provider_key, address, display_name, secret_ref]
+              properties:
+                workspace_id:
+                  type: string
+                provider_key:
+                  type: string
+                address:
+                  type: string
+                  format: email
+                display_name:
+                  type: string
+                secret_ref:
+                  type: string
+                mailbox:
+                  type: object
+                  properties:
+                    external_id:
+                      type: string
+                    email:
+                      type: string
+      responses:
+        "201":
+          description: Registered mail account
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/PublicMailAccount"
+        "413":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+
+  /accounts/{account}:
+    delete:
+      operationId: vaulter.mail.v1.accounts.destroy
+      summary: Disconnect account, bump monotonic epoch, revoke handles, scrub cached mail bytes; preserves Drive copies and receipts
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+      responses:
+        "200":
+          description: Disconnected account summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [account_id, status, epoch, destroyed_handles]
+                    properties:
+                      account_id: { type: string }
+                      status: { type: string, enum: [revoked] }
+                      epoch: { type: integer }
+                      destroyed_handles: { type: integer }
+        "403":
+          $ref: "#/components/responses/Problem"
+        "404":
+          $ref: "#/components/responses/Problem"
+
+  /accounts/{account}/folders:
+    get:
+      operationId: vaulter.mail.v1.folders.index
+      summary: List folders for an active authorized mail account
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+      responses:
+        "200":
+          description: Folder list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MailFolder"
+
+  /accounts/{account}/threads:
+    get:
+      operationId: vaulter.mail.v1.threads.index
+      summary: List threads for an active authorized mail account
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+      responses:
+        "200":
+          description: Thread list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MailThread"
+
+  /accounts/{account}/messages:
+    get:
+      operationId: vaulter.mail.v1.messages.index
+      summary: Search and list sanitized messages for an active authorized mail account
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: folder_id
+          in: query
+          schema: { type: string }
+        - name: thread_id
+          in: query
+          schema: { type: string }
+        - name: unread
+          in: query
+          schema: { type: boolean }
+        - name: per_page
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100 }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Paginated message list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MailMessage"
+                  meta:
+                    type: object
+                    required: [page, per_page, total, has_more]
+                    properties:
+                      page: { type: integer }
+                      per_page: { type: integer }
+                      total: { type: integer }
+                      has_more: { type: boolean }
+
+  /accounts/{account}/messages/{message}:
+    get:
+      operationId: vaulter.mail.v1.messages.show
+      summary: Fetch one sanitized message with attachment metadata (post-read ACL checked)
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+        - name: message
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Sanitized message detail
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/MailMessage"
+        "404":
+          $ref: "#/components/responses/Problem"
+
+  /accounts/{account}/sync:
+    post:
+      operationId: vaulter.mail.v1.accounts.sync
+      summary: Atomically sync a mailbox page with cursor CAS, maxPageSize, and maxAttachmentBytes enforcement
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+      responses:
+        "200":
+          description: Sync summary with advanced cursor
+        "409":
+          $ref: "#/components/responses/Problem"
+        "413":
+          $ref: "#/components/responses/Problem"
+
+  /accounts/{account}/attachments/{attachment}/handles:
+    post:
+      operationId: vaulter.mail.v1.handles.store
+      summary: Mint an actor-bound, epoch-bound, TTL-bounded opaque attachment handle
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+        - name: attachment
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "201":
+          description: Minted handle
+        "403":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+
+  /attachments/save-to-drive:
+    post:
+      operationId: vaulter.mail.v1.attachments.save_to_drive
+      summary: Explicitly verify, scan, post-scan ACL check, and commit an attachment into Vaulter Drive with an independent SaveReceipt
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          schema: { type: string }
+      responses:
+        "201":
+          description: Committed or recorded SaveReceipt
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/SaveReceipt"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "413":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+
+  /receipts/{operationId}:
+    get:
+      operationId: vaulter.mail.v1.receipts.show
+      summary: Verify a workspace-and-actor scoped SaveReceipt and independent Drive copy status
+      parameters:
+        - name: operationId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Receipt and Drive verification status
+        "404":
+          $ref: "#/components/responses/Problem"
+
+  /drafts:
+    get:
+      operationId: vaulter.mail.v1.drafts.index
+      summary: List compose/reply/forward drafts (requires vaulter-mail.compose_enabled=true)
+      responses:
+        "200":
+          description: Draft list
+        "403":
+          $ref: "#/components/responses/Problem"
+    post:
+      operationId: vaulter.mail.v1.drafts.store
+      summary: Create a compose/reply/forward draft (requires vaulter-mail.compose_enabled=true)
+      responses:
+        "201":
+          description: Draft created
+        "403":
+          $ref: "#/components/responses/Problem"
+
+  /drafts/{draft}:
+    patch:
+      operationId: vaulter.mail.v1.drafts.update
+      summary: Update a draft with optimistic If-Match version concurrency
+      parameters:
+        - name: draft
+          in: path
+          required: true
+          schema: { type: string }
+        - name: If-Match
+          in: header
+          schema: { type: string }
+      responses:
+        "200":
+          description: Updated draft
+        "412":
+          $ref: "#/components/responses/Problem"
+        "428":
+          $ref: "#/components/responses/Problem"
+    delete:
+      operationId: vaulter.mail.v1.drafts.destroy
+      summary: Discard a draft
+      parameters:
+        - name: draft
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Draft discarded
+
+  /drafts/{draft}/send:
+    post:
+      operationId: vaulter.mail.v1.drafts.send
+      summary: Send a draft via idempotent outbox with explicit recipient confirmation and unknown_outcome safety
+      parameters:
+        - name: draft
+          in: path
+          required: true
+          schema: { type: string }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Send outbox state (sent, pending, unknown_outcome, failed)
+        "403":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+
+components:
+  parameters:
+    AccountId:
+      name: account
+      in: path
+      required: true
+      schema:
+        type: string
+  responses:
+    Problem:
+      description: RFC 9457 problem+json error response
+      content:
+        application/problem+json:
+          schema:
+            type: object
+            required: [type, title, status, code, detail, retryable, request_id, meta]
+            properties:
+              type: { type: string }
+              title: { type: string }
+              status: { type: integer }
+              code: { type: string }
+              detail: { type: string }
+              retryable: { type: string, enum: [never, immediate, with_backoff] }
+              request_id: { type: string }
+              meta: { type: object }
+  schemas:
+    PublicMailAccount:
+      type: object
+      required: [id, workspace_id, provider_key, address, display_name, status, epoch, revoked_at]
+      additionalProperties: false
+      properties:
+        id: { type: string }
+        workspace_id: { type: string }
+        provider_key: { type: string }
+        address: { type: string }
+        display_name: { type: string }
+        status: { type: string, enum: [active, revoked] }
+        epoch: { type: integer }
+        revoked_at: { type: [string, "null"] }
+        mailboxes:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              external_id: { type: string }
+              email: { type: string }
+    MailFolder:
+      type: object
+      required: [id, mailbox_id, external_id, name, role, unread_count]
+      properties:
+        id: { type: string }
+        mailbox_id: { type: string }
+        external_id: { type: string }
+        name: { type: string }
+        role: { type: string, enum: [inbox, sent, drafts, archive, trash, custom] }
+        unread_count: { type: integer }
+    MailThread:
+      type: object
+      required: [id, mailbox_id, external_id, subject, participant_summary, last_message_at, message_count, unread_count]
+      properties:
+        id: { type: string }
+        mailbox_id: { type: string }
+        external_id: { type: string }
+        subject: { type: string }
+        participant_summary: { type: string }
+        last_message_at: { type: string }
+        message_count: { type: integer }
+        unread_count: { type: integer }
+    MailMessage:
+      type: object
+      required: [id, account_id, mailbox_id, folder_id, thread_id, external_id, subject, from, to, cc, sent_at, text_body, sanitized_html, html_preview, is_read, deleted_in_provider, attachments]
+      properties:
+        id: { type: string }
+        account_id: { type: string }
+        mailbox_id: { type: string }
+        folder_id: { type: string }
+        thread_id: { type: string }
+        external_id: { type: string }
+        rfc_message_id: { type: [string, "null"] }
+        in_reply_to: { type: [string, "null"] }
+        subject: { type: string }
+        from: { type: string }
+        to: { type: array, items: { type: string } }
+        cc: { type: array, items: { type: string } }
+        sent_at: { type: string }
+        text_body: { type: string }
+        sanitized_html: { type: string }
+        html_preview: { type: object }
+        is_read: { type: boolean }
+        deleted_in_provider: { type: boolean }
+        attachments:
+          type: array
+          items:
+            type: object
+    SaveReceipt:
+      type: object
+      required: [id, operation_id, workspace_id, account_id, attachment_id, drive_id, target_folder_id, target_node_id, target_filename, content_sha256, verified_mime, status, created_at]
+      properties:
+        id: { type: string }
+        operation_id: { type: string }
+        workspace_id: { type: string }
+        account_id: { type: string }
+        attachment_id: { type: string }
+        drive_id: { type: string }
+        target_folder_id: { type: [string, "null"] }
+        target_node_id: { type: [string, "null"] }
+        target_filename: { type: string }
+        content_sha256: { type: [string, "null"] }
+        verified_mime: { type: string }
+        status: { type: string, enum: [committed, aborted, failed] }
+        created_at: { type: string }
