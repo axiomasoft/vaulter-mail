@@ -1,0 +1,33 @@
+{
+  "name": "@vaulter/mail-runtime",
+  "version": "1.0.0",
+  "description": "Browser-safe mail runtime, HTML5 sanitizer, RFC 5322/MIME .eml parser, and Attachment-to-Drive provider for Vaulter Mail.",
+  "license": "proprietary",
+  "type": "module",
+  "engines": {
+    "node": ">=26.13.1"
+  },
+  "vaulter": {
+    "api": "1"
+  },
+  "files": [
+    "dist"
+  ],
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "parse5": "^7.3.0"
+  }
+}

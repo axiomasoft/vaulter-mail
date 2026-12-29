@@ -1,0 +1,37 @@
+{
+  "name": "@vaulter/mail-vue",
+  "version": "1.0.0",
+  "description": "Vue 3 Inbox, .eml viewer, and typed HTTP client for Vaulter Mail.",
+  "license": "proprietary",
+  "type": "module",
+  "engines": {
+    "node": ">=26.13.1"
+  },
+  "vaulter": {
+    "api": "1"
+  },
+  "files": [
+    "dist"
+  ],
+  "main": "./dist/vaulter-mail-vue.js",
+  "module": "./dist/vaulter-mail-vue.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/vaulter-mail-vue.js"
+    },
+    "./style.css": "./dist/vaulter-mail-vue.css"
+  },
+  "scripts": {
+    "typecheck": "vue-tsc -p tsconfig.json --noEmit",
+    "build": "vue-tsc -p tsconfig.json --noEmit && vite build",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@vaulter/mail-runtime": "^1.0.0"
+  },
+  "peerDependencies": {
+    "vue": "^3.5.0"
+  }
+}

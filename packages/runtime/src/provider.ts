@@ -1,9 +1,13 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import {
+  computeSha256Hex,
+  computeSha256Text,
+  generateOpaqueToken,
+  generateUuid,
+} from './crypto.js';
 import {
   assertNonEmptyId,
   buildOfficeHandoff,
   buildPdfViewerHandoff,
-  computeSha256Hex,
   DEFAULT_MAX_ATTACHMENT_BYTES,
   DEFAULT_MAX_HTML_BYTES,
   makeAttachmentKey,
@@ -13,11 +17,16 @@ import {
   makeThreadKey,
   probeAttachmentFormat,
   sanitizeMailHtml,
+  sanitizeTargetFilename,
   type AttachmentFormatProbe,
   type OfficeHandoffPayload,
   type PdfViewerHandoff,
   type SanitizedMailHtml,
-} from './messages.ts';
+} from './messages.js';
+
+export const DEFAULT_MAX_PAGE_SIZE = 100;
+export const DEFAULT_HANDLE_TTL_SECONDS = 300;
+export const DEFAULT_MAX_HANDLE_TTL_SECONDS = 3600;
 
 export type MailErrorCode =
   | 'send_not_supported'
@@ -31,6 +40,10 @@ export type MailErrorCode =
   | 'handle_invalid'
   | 'handle_expired'
   | 'handle_revoked'
+  | 'invalid_ttl'
+  | 'invalid_filename'
+  | 'limit_exceeded'
+  | 'idempotency_payload_mismatch'
   | 'unauthorized'
   | 'destination_revoked'
   | 'source_verification_failed'
@@ -61,7 +74,7 @@ export interface MailAccount {
   providerId: string;
   address: string;
   displayName: string;
-  /** Opaque host vault reference; plaintext secrets are never stored in vaulter-mail. */
+  /** Opaque host vault reference; plaintext secrets are never stored in vaulter-mail or exposed in public views. */
   secretRef: string;
   permissions: readonly MailPermission[];
   retentionPolicy: MailRetentionPolicy;
@@ -69,6 +82,11 @@ export interface MailAccount {
   epoch: number;
   revokedAt: string | null;
 }
+
+/**
+ * Public UI/API projection of MailAccount: strictly omits `secretRef`.
+ */
+export type PublicMailAccount = Omit<MailAccount, 'secretRef'>;
 
 export interface Mailbox {
   key: string;
@@ -152,6 +170,8 @@ export interface AttachmentHandle {
   messageKey: string;
   attachmentKey: string;
   providerAttachmentId: string;
+  principalId: string;
+  workspaceId: string;
   filename: string;
   declaredMimeType: string;
   sizeBytes: number;
@@ -227,6 +247,8 @@ export type SaveReceiptStatus = 'committed' | 'aborted' | 'failed';
 export interface SaveReceipt {
   receiptId: string;
   operationId: string;
+  requestFingerprint: string;
+  principalId: string;
   status: SaveReceiptStatus;
   workspaceId: string;
   destinationFolderId: string;
@@ -247,14 +269,21 @@ export interface SaveReceipt {
   errorMessage: string | null;
 }
 
+function makeWorkspaceOperationKey(workspaceId: string, operationId: string): string {
+  return `op:v1:${JSON.stringify([workspaceId, operationId])}`;
+}
+
 export class SaveReceiptStore {
   private readonly byId = new Map<string, SaveReceipt>();
-  private readonly byOperationId = new Map<string, SaveReceipt>();
+  private readonly byWorkspaceOperation = new Map<string, SaveReceipt>();
 
   put(receipt: SaveReceipt): SaveReceipt {
     const copy: SaveReceipt = { ...receipt };
     this.byId.set(copy.receiptId, copy);
-    this.byOperationId.set(copy.operationId, copy);
+    this.byWorkspaceOperation.set(
+      makeWorkspaceOperationKey(copy.workspaceId, copy.operationId),
+      copy,
+    );
     return copy;
   }
 
@@ -263,19 +292,27 @@ export class SaveReceiptStore {
     return found ? { ...found } : null;
   }
 
-  getByOperationId(operationId: string): SaveReceipt | null {
-    const found = this.byOperationId.get(operationId);
+  getByWorkspaceOperation(workspaceId: string, operationId: string): SaveReceipt | null {
+    const found = this.byWorkspaceOperation.get(
+      makeWorkspaceOperationKey(workspaceId, operationId),
+    );
     return found ? { ...found } : null;
   }
 
-  list(): SaveReceipt[] {
-    return Array.from(this.byId.values(), (entry) => ({ ...entry }));
+  listForWorkspace(workspaceId: string): SaveReceipt[] {
+    const out: SaveReceipt[] = [];
+    for (const entry of this.byId.values()) {
+      if (entry.workspaceId === workspaceId) {
+        out.push({ ...entry });
+      }
+    }
+    return out;
   }
 }
 
 export class InMemoryDriveSavePort implements DriveSavePort {
   private readonly objects = new Map<string, DriveObjectRecord>();
-  private readonly byOperationId = new Map<string, DriveObjectRecord>();
+  private readonly byWorkspaceOperation = new Map<string, DriveObjectRecord>();
 
   async commit(input: {
     operationId: string;
@@ -287,11 +324,23 @@ export class InMemoryDriveSavePort implements DriveSavePort {
     sha256: string;
     bytes: Uint8Array;
   }): Promise<{ driveObjectId: string; committedAt: string }> {
-    const existing = this.byOperationId.get(input.operationId);
+    const opKey = makeWorkspaceOperationKey(input.workspaceId, input.operationId);
+    const existing = this.byWorkspaceOperation.get(opKey);
     if (existing) {
+      if (
+        existing.destinationFolderId !== input.destinationFolderId ||
+        existing.name !== input.name ||
+        existing.mimeType !== input.mimeType ||
+        existing.sha256 !== input.sha256
+      ) {
+        throw new MailProviderError(
+          'idempotency_payload_mismatch',
+          `Operation "${input.operationId}" was already committed with different parameters`,
+        );
+      }
       return { driveObjectId: existing.driveObjectId, committedAt: existing.committedAt };
     }
-    const driveObjectId = `drv_${randomUUID()}`;
+    const driveObjectId = `drv_${generateUuid()}`;
     const committedAt = new Date().toISOString();
     const record: DriveObjectRecord = {
       driveObjectId,
@@ -306,7 +355,7 @@ export class InMemoryDriveSavePort implements DriveSavePort {
       committedAt,
     };
     this.objects.set(driveObjectId, record);
-    this.byOperationId.set(input.operationId, record);
+    this.byWorkspaceOperation.set(opKey, record);
     return { driveObjectId, committedAt };
   }
 
@@ -377,7 +426,9 @@ export interface ReadOnlyMailProviderOptions {
   receiptStore?: SaveReceiptStore;
   maxAttachmentBytes?: number;
   maxHtmlBytes?: number;
+  maxPageSize?: number;
   defaultHandleTtlSeconds?: number;
+  maxHandleTtlSeconds?: number;
   allowSafeInlineDataImages?: boolean;
   clock?: () => Date;
 }
@@ -411,20 +462,59 @@ const DEFAULT_READ_ONLY_PERMISSIONS: readonly MailPermission[] = Object.freeze([
   'mail.export.drive',
 ]);
 
+function toPublicAccount(account: MailAccount): PublicMailAccount {
+  const { secretRef: _omitted, ...publicView } = account;
+  return {
+    ...publicView,
+    permissions: [...publicView.permissions],
+    retentionPolicy: { ...publicView.retentionPolicy },
+  };
+}
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((item, idx) => item === b[idx]);
+}
+
+function assertValidActor(actor: MailProviderActor): void {
+  assertNonEmptyId(actor.principalId, 'actor.principalId');
+  assertNonEmptyId(actor.workspaceId, 'actor.workspaceId');
+}
+
+function computeSaveRequestFingerprint(input: {
+  handleToken: string;
+  destinationFolderId: string;
+  targetFilename: string | null;
+}): string {
+  return computeSha256Text(
+    JSON.stringify({
+      handleToken: input.handleToken,
+      destinationFolderId: input.destinationFolderId,
+      targetFilename: input.targetFilename,
+    }),
+  );
+}
+
+interface InFlightSaveEntry {
+  principalId: string;
+  fingerprint: string;
+  promise: Promise<SaveReceipt>;
+}
+
 /**
- * Read-only mail provider for Vaulter Office (EX03).
+ * Hardened Read-Only Mail Provider for Vaulter Office.
  *
- * Guarantees:
- * - No mail sending capability exists in this module.
- * - Message keys include both `accountId` and `providerMessageId`.
- * - Each mailbox owns an independent provider cursor.
- * - Repeated page sync is idempotent and never duplicates messages or attachments.
- * - HTML previews block remote images and active content (HT01 restricted mode).
- * - PDF handoffs verify magic bytes and disable active content (PF01 read-only mode).
- * - Explicit "Save to Drive" verifies source, scans bytes, checks destination auth
- *   before and after scan, commits an independent Drive object, and stores a separate receipt.
- * - Deleting a message or disconnecting a mail account destroys handles and aborts
- *   in-flight transfers, but NEVER deletes previously confirmed Drive objects or receipts.
+ * Security & correctness invariants:
+ * - Zero send capability in read-only runtime mode.
+ * - `secretRef` is stored privately and NEVER exposed via `getAccount` / `PublicMailAccount`.
+ * - Strictly monotonic `epoch` per account ID across disconnect/re-registration.
+ * - Every read, list, handle, delete, disconnect, and save call enforces actor authorization.
+ * - Actor-bound (`principalId`, `workspaceId`) & epoch-bound opaque handles with validated finite integer TTLs.
+ * - Workspace-scoped `(workspaceId, operationId)` idempotency with actor ownership, SHA-256 request
+ *   payload digest mismatch detection (`idempotency_payload_mismatch`), and in-flight mutex deduplication.
+ * - Target filename sanitization & dangerous extension blocking on BOTH original & target filenames.
+ * - Verified canonical MIME (`probe.verifiedMimeType`) passed to Drive commit, never raw declared MIME.
+ * - Atomic `syncPage` validating cursor CAS, `maxPageSize`, `maxAttachmentBytes`, and epoch before mutating state.
+ * - `disconnectAccount` purges local mailbox/message/attachment state while preserving confirmed Drive copies and receipts.
  */
 export class ReadOnlyMailProvider {
   readonly mode = 'read-only' as const;
@@ -436,11 +526,14 @@ export class ReadOnlyMailProvider {
   readonly receipts: SaveReceiptStore;
   private readonly maxAttachmentBytes: number;
   private readonly maxHtmlBytes: number;
+  private readonly maxPageSize: number;
   private readonly defaultHandleTtlSeconds: number;
+  private readonly maxHandleTtlSeconds: number;
   private readonly allowSafeInlineDataImages: boolean;
   private readonly clock: () => Date;
 
   private readonly accounts = new Map<string, MailAccount>();
+  private readonly highestEpochs = new Map<string, number>();
   private readonly mailboxes = new Map<string, Mailbox>();
   private readonly folders = new Map<string, Folder>();
   private readonly cursors = new Map<string, MailCursor>();
@@ -449,6 +542,7 @@ export class ReadOnlyMailProvider {
   private readonly attachments = new Map<string, AttachmentMetadata>();
   private readonly attachmentBytes = new Map<string, Uint8Array>();
   private readonly handles = new Map<string, AttachmentHandle>();
+  private readonly inFlightSaves = new Map<string, InFlightSaveEntry>();
 
   constructor(options: ReadOnlyMailProviderOptions) {
     this.authorization = options.authorization;
@@ -457,7 +551,11 @@ export class ReadOnlyMailProvider {
     this.receipts = options.receiptStore ?? new SaveReceiptStore();
     this.maxAttachmentBytes = options.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
     this.maxHtmlBytes = options.maxHtmlBytes ?? DEFAULT_MAX_HTML_BYTES;
-    this.defaultHandleTtlSeconds = options.defaultHandleTtlSeconds ?? 300;
+    this.maxPageSize = options.maxPageSize ?? DEFAULT_MAX_PAGE_SIZE;
+    this.maxHandleTtlSeconds = options.maxHandleTtlSeconds ?? DEFAULT_MAX_HANDLE_TTL_SECONDS;
+    this.defaultHandleTtlSeconds = this.validateTtl(
+      options.defaultHandleTtlSeconds ?? DEFAULT_HANDLE_TTL_SECONDS,
+    );
     this.allowSafeInlineDataImages = options.allowSafeInlineDataImages === true;
     this.clock = options.clock ?? (() => new Date());
   }
@@ -476,7 +574,7 @@ export class ReadOnlyMailProvider {
     ) {
       throw new MailProviderError(
         'send_not_supported',
-        'Mail sending is disabled in EX03 read-only mode; requires a separate card with recipient confirmation and unknown-outcome handling.',
+        'Mail sending is disabled in read-only mode; opt-in compose requires recipient confirmation and outbox tracking.',
       );
     }
   }
@@ -488,10 +586,26 @@ export class ReadOnlyMailProvider {
     displayName: string;
     secretRef: string;
     handleTtlSeconds?: number;
-  }): MailAccount {
+  }): PublicMailAccount {
     const id = assertNonEmptyId(input.id, 'account.id');
     const providerId = assertNonEmptyId(input.providerId, 'account.providerId');
     const secretRef = assertNonEmptyId(input.secretRef, 'account.secretRef');
+    const ttl = this.validateTtl(input.handleTtlSeconds ?? this.defaultHandleTtlSeconds);
+
+    // Strictly monotonic epoch: re-registering an existing or previously revoked account NEVER resets to 1.
+    const prevEpoch = Math.max(
+      this.highestEpochs.get(id) ?? 0,
+      this.accounts.get(id)?.epoch ?? 0,
+    );
+    const nextEpoch = prevEpoch + 1;
+    this.highestEpochs.set(id, nextEpoch);
+
+    // If re-registering over an existing account, revoke any older epoch handles.
+    for (const handle of this.handles.values()) {
+      if (handle.accountId === id && handle.revokedAt === null) {
+        this.revokeHandleInternal(handle.token, 'account_reregistered');
+      }
+    }
 
     const account: MailAccount = {
       id,
@@ -503,19 +617,30 @@ export class ReadOnlyMailProvider {
       retentionPolicy: {
         deleteMessageDeletesDriveCopy: false,
         disconnectAccountDeletesDriveCopy: false,
-        handleTtlSeconds: input.handleTtlSeconds ?? this.defaultHandleTtlSeconds,
+        handleTtlSeconds: ttl,
       },
       status: 'active',
-      epoch: 1,
+      epoch: nextEpoch,
       revokedAt: null,
     };
     this.accounts.set(id, account);
-    return { ...account };
+    return toPublicAccount(account);
   }
 
-  getAccount(accountId: string): MailAccount | null {
+  async getAccount(accountId: string, actor: MailProviderActor): Promise<PublicMailAccount | null> {
+    assertValidActor(actor);
     const account = this.accounts.get(accountId);
-    return account ? { ...account } : null;
+    if (!account) {
+      return null;
+    }
+    const canRead = await this.authorization.canReadMail(actor, account.id);
+    if (!canRead) {
+      throw new MailProviderError(
+        'unauthorized',
+        `Actor is not authorized to read mail account "${account.id}"`,
+      );
+    }
+    return toPublicAccount(account);
   }
 
   registerMailbox(input: {
@@ -537,48 +662,82 @@ export class ReadOnlyMailProvider {
     return { ...mailbox };
   }
 
-  getMailboxCursor(accountId: string, mailboxId: string): MailCursor | null {
+  async getMailboxCursor(
+    accountId: string,
+    mailboxId: string,
+    actor: MailProviderActor,
+  ): Promise<MailCursor | null> {
+    assertValidActor(actor);
+    this.requireActiveAccount(accountId);
+    const canRead = await this.authorization.canReadMail(actor, accountId);
+    if (!canRead) {
+      throw new MailProviderError(
+        'unauthorized',
+        `Actor is not authorized to read mailbox cursor for account "${accountId}"`,
+      );
+    }
     const cursor = this.cursors.get(makeMailboxKey(accountId, mailboxId));
     return cursor ? { ...cursor } : null;
   }
 
   /**
-   * Idempotently ingest a page from the mail provider using the mailbox's separate cursor.
-   * Re-syncing the same page never duplicates messages, threads, or attachments.
+   * Atomically and idempotently ingest a page from the mail provider using the mailbox's separate cursor.
+   * Validates ALL items, limits (`maxPageSize`, `maxAttachmentBytes`), cursor CAS, and epoch BEFORE mutating state.
    */
   async syncPage(page: MailSyncPage, actor: MailProviderActor): Promise<MailSyncSummary> {
+    assertValidActor(actor);
+    assertNonEmptyId(page.nextCursor, 'page.nextCursor');
+
     const account = this.requireActiveAccount(page.accountId);
+    const startEpoch = account.epoch;
     const canRead = await this.authorization.canReadMail(actor, account.id);
     if (!canRead) {
-      throw new MailProviderError('unauthorized', `Actor is not authorized to read mail account "${account.id}"`);
+      throw new MailProviderError(
+        'unauthorized',
+        `Actor is not authorized to read mail account "${account.id}"`,
+      );
     }
 
     const mailboxKey = makeMailboxKey(account.id, page.mailboxId);
     if (!this.mailboxes.has(mailboxKey)) {
-      throw new MailProviderError('mailbox_not_found', `Mailbox "${page.mailboxId}" not found for account "${account.id}"`);
+      throw new MailProviderError(
+        'mailbox_not_found',
+        `Mailbox "${page.mailboxId}" not found for account "${account.id}"`,
+      );
+    }
+
+    if (page.messages.length > this.maxPageSize) {
+      throw new MailProviderError(
+        'limit_exceeded',
+        `Sync page contains ${page.messages.length} messages, exceeding maxPageSize (${this.maxPageSize})`,
+      );
     }
 
     const existingCursor = this.cursors.get(mailboxKey) ?? null;
-    if (
-      page.expectedCursor !== null &&
-      existingCursor !== null &&
-      existingCursor.providerCursor !== page.expectedCursor
-    ) {
-      throw new MailProviderError(
-        'cursor_mismatch',
-        `Expected cursor "${page.expectedCursor}" does not match current mailbox cursor "${existingCursor.providerCursor}"`,
-      );
-    }
-    if (page.expectedCursor !== null && existingCursor === null) {
+    if (existingCursor === null && page.expectedCursor !== null) {
       throw new MailProviderError(
         'cursor_mismatch',
         `Expected cursor "${page.expectedCursor}" but mailbox has no persisted cursor`,
       );
     }
+    if (existingCursor !== null && page.expectedCursor === null) {
+      throw new MailProviderError(
+        'cursor_mismatch',
+        `Expected null cursor but mailbox already has persisted cursor "${existingCursor.providerCursor}"`,
+      );
+    }
+    if (existingCursor !== null && existingCursor.providerCursor !== page.expectedCursor) {
+      throw new MailProviderError(
+        'cursor_mismatch',
+        `Expected cursor "${page.expectedCursor}" does not match current mailbox cursor "${existingCursor.providerCursor}"`,
+      );
+    }
 
+    // Phase 1: Stage & validate all folders, messages, and attachments BEFORE mutating state.
+    const stagedFolders: Folder[] = [];
     for (const incomingFolder of page.folders ?? []) {
       const folderKey = makeFolderKey(account.id, page.mailboxId, incomingFolder.providerFolderId);
-      this.folders.set(folderKey, {
+      stagedFolders.push({
         key: folderKey,
         accountId: account.id,
         mailboxId: page.mailboxId,
@@ -588,21 +747,26 @@ export class ReadOnlyMailProvider {
       });
     }
 
-    let addedMessages = 0;
-    let updatedMessages = 0;
-    let deduplicatedMessages = 0;
-    let addedAttachments = 0;
-    let deduplicatedAttachments = 0;
+    interface StagedAttachment {
+      meta: AttachmentMetadata;
+      bytes: Uint8Array;
+    }
+
+    interface StagedMessage {
+      message: MailMessage;
+      attachments: StagedAttachment[];
+    }
+
+    const stagedMessages: StagedMessage[] = [];
+    const seenAttachmentKeysInPage = new Set<string>();
 
     for (const incoming of page.messages) {
-      // Re-check account remained active throughout sync.
-      this.requireActiveAccountEpoch(account.id, account.epoch);
+      this.requireActiveAccountEpoch(account.id, startEpoch);
 
       const messageKey = makeMessageKey(account.id, incoming.providerMessageId);
       const folderKey = makeFolderKey(account.id, page.mailboxId, incoming.providerFolderId);
       const threadKey = makeThreadKey(account.id, incoming.providerThreadId);
 
-      const existingMsg = this.messages.get(messageKey);
       const htmlPreview = sanitizeMailHtml(incoming.htmlBody ?? '', {
         maxBytes: this.maxHtmlBytes,
         allowSafeInlineDataImages: this.allowSafeInlineDataImages,
@@ -610,7 +774,22 @@ export class ReadOnlyMailProvider {
       const textBody = incoming.textBody ?? htmlPreview.plainText;
 
       const attachmentKeys: string[] = [];
+      const stagedAtts: StagedAttachment[] = [];
+
       for (const att of incoming.attachments ?? []) {
+        if (att.sizeBytes < 0 || !Number.isFinite(att.sizeBytes)) {
+          throw new MailProviderError(
+            'source_verification_failed',
+            `Attachment "${att.filename}" has invalid sizeBytes`,
+          );
+        }
+        if (att.bytes.byteLength > this.maxAttachmentBytes || att.sizeBytes > this.maxAttachmentBytes) {
+          throw new MailProviderError(
+            'oversize_attachment',
+            `Attachment "${att.filename}" exceeds maximum allowed size (${this.maxAttachmentBytes} bytes)`,
+          );
+        }
+
         const attachmentKey = makeAttachmentKey(
           account.id,
           incoming.providerMessageId,
@@ -618,30 +797,30 @@ export class ReadOnlyMailProvider {
         );
         attachmentKeys.push(attachmentKey);
 
-        if (this.attachments.has(attachmentKey)) {
-          deduplicatedAttachments++;
-        } else {
+        if (!this.attachments.has(attachmentKey) && !seenAttachmentKeysInPage.has(attachmentKey)) {
+          seenAttachmentKeysInPage.add(attachmentKey);
           const sha256 = att.sha256 ?? computeSha256Hex(att.bytes);
-          this.attachments.set(attachmentKey, {
-            key: attachmentKey,
-            id: attachmentKey,
-            accountId: account.id,
-            mailboxId: page.mailboxId,
-            messageKey,
-            providerMessageId: incoming.providerMessageId,
-            providerAttachmentId: att.providerAttachmentId,
-            filename: att.filename,
-            declaredMimeType: att.declaredMimeType.split(';')[0].trim().toLowerCase(),
-            sizeBytes: att.sizeBytes,
-            sha256,
+          stagedAtts.push({
+            meta: {
+              key: attachmentKey,
+              id: attachmentKey,
+              accountId: account.id,
+              mailboxId: page.mailboxId,
+              messageKey,
+              providerMessageId: incoming.providerMessageId,
+              providerAttachmentId: att.providerAttachmentId,
+              filename: att.filename,
+              declaredMimeType: att.declaredMimeType.split(';')[0]!.trim().toLowerCase(),
+              sizeBytes: att.sizeBytes,
+              sha256,
+            },
+            bytes: new Uint8Array(att.bytes),
           });
-          this.attachmentBytes.set(attachmentKey, new Uint8Array(att.bytes));
-          addedAttachments++;
         }
       }
 
-      if (!existingMsg) {
-        this.messages.set(messageKey, {
+      stagedMessages.push({
+        message: {
           key: messageKey,
           accountId: account.id,
           mailboxId: page.mailboxId,
@@ -658,48 +837,80 @@ export class ReadOnlyMailProvider {
           htmlPreview,
           attachmentKeys,
           deletedInProvider: false,
-        });
+        },
+        attachments: stagedAtts,
+      });
+    }
+
+    // Final epoch check right before synchronous atomic commit.
+    this.requireActiveAccountEpoch(account.id, startEpoch);
+
+    // Phase 2: Synchronous atomic commit to local state.
+    for (const folder of stagedFolders) {
+      this.folders.set(folder.key, folder);
+    }
+
+    let addedMessages = 0;
+    let updatedMessages = 0;
+    let deduplicatedMessages = 0;
+    let addedAttachments = 0;
+    let deduplicatedAttachments = 0;
+
+    for (const staged of stagedMessages) {
+      for (const attKey of staged.message.attachmentKeys) {
+        if (this.attachments.has(attKey)) {
+          deduplicatedAttachments++;
+        }
+      }
+      for (const att of staged.attachments) {
+        if (!this.attachments.has(att.meta.key)) {
+          this.attachments.set(att.meta.key, att.meta);
+          this.attachmentBytes.set(att.meta.key, att.bytes);
+          addedAttachments++;
+        }
+      }
+
+      const existingMsg = this.messages.get(staged.message.key);
+      if (!existingMsg) {
+        this.messages.set(staged.message.key, staged.message);
         addedMessages++;
       } else {
         const sameContent =
-          existingMsg.folderKey === folderKey &&
-          existingMsg.subject === incoming.subject &&
-          existingMsg.textBody === textBody &&
-          existingMsg.attachmentKeys.length === attachmentKeys.length &&
-          existingMsg.attachmentKeys.every((key, idx) => key === attachmentKeys[idx]);
+          existingMsg.folderKey === staged.message.folderKey &&
+          existingMsg.threadKey === staged.message.threadKey &&
+          existingMsg.subject === staged.message.subject &&
+          existingMsg.from === staged.message.from &&
+          sameStringArray(existingMsg.to, staged.message.to) &&
+          sameStringArray(existingMsg.cc, staged.message.cc) &&
+          existingMsg.sentAt === staged.message.sentAt &&
+          existingMsg.textBody === staged.message.textBody &&
+          existingMsg.htmlPreview.html === staged.message.htmlPreview.html &&
+          existingMsg.deletedInProvider === staged.message.deletedInProvider &&
+          sameStringArray(existingMsg.attachmentKeys, staged.message.attachmentKeys);
 
         if (sameContent) {
           deduplicatedMessages++;
         } else {
-          this.messages.set(messageKey, {
-            ...existingMsg,
-            folderKey,
-            threadKey,
-            threadId: incoming.providerThreadId,
-            subject: incoming.subject,
-            textBody,
-            htmlPreview,
-            attachmentKeys,
-          });
+          this.messages.set(staged.message.key, staged.message);
           updatedMessages++;
         }
       }
 
-      const existingThread = this.threads.get(threadKey);
+      const existingThread = this.threads.get(staged.message.threadKey);
       if (!existingThread) {
-        this.threads.set(threadKey, {
-          key: threadKey,
+        this.threads.set(staged.message.threadKey, {
+          key: staged.message.threadKey,
           accountId: account.id,
           mailboxId: page.mailboxId,
-          providerThreadId: incoming.providerThreadId,
-          subject: incoming.subject,
-          messageKeys: [messageKey],
-          updatedAt: incoming.sentAt,
+          providerThreadId: staged.message.threadId,
+          subject: staged.message.subject,
+          messageKeys: [staged.message.key],
+          updatedAt: staged.message.sentAt,
         });
-      } else if (!existingThread.messageKeys.includes(messageKey)) {
-        existingThread.messageKeys.push(messageKey);
-        if (incoming.sentAt > existingThread.updatedAt) {
-          existingThread.updatedAt = incoming.sentAt;
+      } else if (!existingThread.messageKeys.includes(staged.message.key)) {
+        existingThread.messageKeys.push(staged.message.key);
+        if (staged.message.sentAt > existingThread.updatedAt) {
+          existingThread.updatedAt = staged.message.sentAt;
         }
       }
     }
@@ -709,7 +920,7 @@ export class ReadOnlyMailProvider {
       mailboxId: page.mailboxId,
       providerCursor: page.nextCursor,
       pageToken: page.pageToken ?? null,
-      epoch: account.epoch,
+      epoch: startEpoch,
       generation: existingCursor ? existingCursor.generation + 1 : 1,
       updatedAt: this.clock().toISOString(),
     };
@@ -728,6 +939,7 @@ export class ReadOnlyMailProvider {
   }
 
   async getMessage(messageKey: string, actor: MailProviderActor): Promise<MailMessage> {
+    assertValidActor(actor);
     const message = this.messages.get(messageKey);
     if (!message) {
       throw new MailProviderError('message_not_found', `Message "${messageKey}" not found`);
@@ -735,12 +947,28 @@ export class ReadOnlyMailProvider {
     this.requireActiveAccount(message.accountId);
     const canRead = await this.authorization.canReadMail(actor, message.accountId);
     if (!canRead) {
-      throw new MailProviderError('unauthorized', `Actor is not authorized to read message "${messageKey}"`);
+      throw new MailProviderError(
+        'unauthorized',
+        `Actor is not authorized to read message "${messageKey}"`,
+      );
     }
     return this.cloneMessage(message);
   }
 
-  listMessages(accountId: string, mailboxId?: string): MailMessage[] {
+  async listMessages(
+    accountId: string,
+    actor: MailProviderActor,
+    mailboxId?: string,
+  ): Promise<MailMessage[]> {
+    assertValidActor(actor);
+    this.requireActiveAccount(accountId);
+    const canRead = await this.authorization.canReadMail(actor, accountId);
+    if (!canRead) {
+      throw new MailProviderError(
+        'unauthorized',
+        `Actor is not authorized to list messages for account "${accountId}"`,
+      );
+    }
     const out: MailMessage[] = [];
     for (const message of this.messages.values()) {
       if (message.accountId !== accountId) {
@@ -754,7 +982,20 @@ export class ReadOnlyMailProvider {
     return out;
   }
 
-  listFolders(accountId: string, mailboxId?: string): Folder[] {
+  async listFolders(
+    accountId: string,
+    actor: MailProviderActor,
+    mailboxId?: string,
+  ): Promise<Folder[]> {
+    assertValidActor(actor);
+    this.requireActiveAccount(accountId);
+    const canRead = await this.authorization.canReadMail(actor, accountId);
+    if (!canRead) {
+      throw new MailProviderError(
+        'unauthorized',
+        `Actor is not authorized to list folders for account "${accountId}"`,
+      );
+    }
     const out: Folder[] = [];
     for (const folder of this.folders.values()) {
       if (folder.accountId !== accountId) {
@@ -768,7 +1009,20 @@ export class ReadOnlyMailProvider {
     return out;
   }
 
-  listThreads(accountId: string, mailboxId?: string): Thread[] {
+  async listThreads(
+    accountId: string,
+    actor: MailProviderActor,
+    mailboxId?: string,
+  ): Promise<Thread[]> {
+    assertValidActor(actor);
+    this.requireActiveAccount(accountId);
+    const canRead = await this.authorization.canReadMail(actor, accountId);
+    if (!canRead) {
+      throw new MailProviderError(
+        'unauthorized',
+        `Actor is not authorized to list threads for account "${accountId}"`,
+      );
+    }
     const out: Thread[] = [];
     for (const thread of this.threads.values()) {
       if (thread.accountId !== accountId) {
@@ -782,10 +1036,22 @@ export class ReadOnlyMailProvider {
     return out;
   }
 
-  listAttachmentsForMessage(messageKey: string): AttachmentMetadata[] {
+  async listAttachmentsForMessage(
+    messageKey: string,
+    actor: MailProviderActor,
+  ): Promise<AttachmentMetadata[]> {
+    assertValidActor(actor);
     const message = this.messages.get(messageKey);
     if (!message) {
-      return [];
+      throw new MailProviderError('message_not_found', `Message "${messageKey}" not found`);
+    }
+    this.requireActiveAccount(message.accountId);
+    const canRead = await this.authorization.canReadMail(actor, message.accountId);
+    if (!canRead) {
+      throw new MailProviderError(
+        'unauthorized',
+        `Actor is not authorized to list attachments for message "${messageKey}"`,
+      );
     }
     const out: AttachmentMetadata[] = [];
     for (const attKey of message.attachmentKeys) {
@@ -798,8 +1064,7 @@ export class ReadOnlyMailProvider {
   }
 
   /**
-   * Issue a temporary opaque handle for an attachment.
-   * Handle is strictly scoped to the account's current epoch.
+   * Issue a temporary actor-bound, workspace-bound, epoch-bound opaque handle for an attachment.
    */
   async createAttachmentHandle(
     messageKey: string,
@@ -807,6 +1072,7 @@ export class ReadOnlyMailProvider {
     actor: MailProviderActor,
     ttlSeconds?: number,
   ): Promise<AttachmentHandle> {
+    assertValidActor(actor);
     const message = this.messages.get(messageKey);
     if (!message) {
       throw new MailProviderError('message_not_found', `Message "${messageKey}" not found`);
@@ -817,7 +1083,10 @@ export class ReadOnlyMailProvider {
     const account = this.requireActiveAccount(message.accountId);
     const canRead = await this.authorization.canReadMail(actor, account.id);
     if (!canRead) {
-      throw new MailProviderError('unauthorized', `Actor is not authorized to access attachments of "${account.id}"`);
+      throw new MailProviderError(
+        'unauthorized',
+        `Actor is not authorized to access attachments of "${account.id}"`,
+      );
     }
 
     const attachmentKey = makeAttachmentKey(
@@ -833,10 +1102,10 @@ export class ReadOnlyMailProvider {
       );
     }
 
-    const effectiveTtl = ttlSeconds ?? account.retentionPolicy.handleTtlSeconds;
+    const effectiveTtl = this.validateTtl(ttlSeconds ?? account.retentionPolicy.handleTtlSeconds);
     const now = this.clock();
     const expiresAt = new Date(now.getTime() + effectiveTtl * 1000);
-    const token = `mhatt_${randomBytes(18).toString('base64url')}`;
+    const token = generateOpaqueToken('mhatt_', 24);
 
     const handle: AttachmentHandle = {
       token,
@@ -846,6 +1115,8 @@ export class ReadOnlyMailProvider {
       messageKey: message.key,
       attachmentKey,
       providerAttachmentId,
+      principalId: actor.principalId,
+      workspaceId: actor.workspaceId,
       filename: attachment.filename,
       declaredMimeType: attachment.declaredMimeType,
       sizeBytes: attachment.sizeBytes,
@@ -859,21 +1130,25 @@ export class ReadOnlyMailProvider {
   }
 
   /**
-   * Resolve a handle to inspect its format and build a restricted PF01 handoff for verified PDFs.
+   * Resolve an actor-bound handle to inspect its format and build a restricted PF01 handoff for verified PDFs.
    */
   async openAttachmentForViewer(
     handleToken: string,
     actor: MailProviderActor,
   ): Promise<OpenedAttachmentResult> {
-    const handle = this.requireValidHandle(handleToken);
+    assertValidActor(actor);
+    const handle = this.requireValidHandle(handleToken, actor);
     const canRead = await this.authorization.canReadMail(actor, handle.accountId);
     if (!canRead) {
-      throw new MailProviderError('unauthorized', `Actor is not authorized to read attachment handle`);
+      throw new MailProviderError(
+        'unauthorized',
+        'Actor is not authorized to read attachment handle',
+      );
     }
     const attachment = this.attachments.get(handle.attachmentKey);
     const bytes = this.attachmentBytes.get(handle.attachmentKey);
     if (!attachment || !bytes) {
-      throw new MailProviderError('attachment_not_found', `Attachment bytes are unavailable`);
+      throw new MailProviderError('attachment_not_found', 'Attachment bytes are unavailable');
     }
     const probe = probeAttachmentFormat(attachment.filename, attachment.declaredMimeType, bytes);
     const pdfViewerHandoff = buildPdfViewerHandoff(handle.token, probe);
@@ -903,7 +1178,7 @@ export class ReadOnlyMailProvider {
     } | null = null;
 
     if (options.handleToken) {
-      const handle = this.requireValidHandle(options.handleToken);
+      const handle = this.requireValidHandle(options.handleToken, actor);
       if (handle.messageKey !== message.key) {
         throw new MailProviderError(
           'handle_invalid',
@@ -930,35 +1205,108 @@ export class ReadOnlyMailProvider {
    * Explicit command to save an attachment into Drive as an independent object.
    *
    * Pipeline:
-   * 1. Idempotency check by operationId.
-   * 2. Validate active account, handle, TTL, epoch, and message state.
-   * 3. Verify source (size cap, declared size, SHA-256, MIME/signature probe).
-   * 4. Check destination authorization BEFORE scan.
-   * 5. Scan attachment bytes.
-   * 6. Re-verify account epoch, handle validity, message state, and destination auth AFTER scan.
-   * 7. Commit independent Drive object and record separate SaveReceipt.
+   * 1. Workspace-scoped `(workspaceId, operationId)` idempotency + payload digest verification + in-flight mutex.
+   * 2. Validate active account, actor-bound handle, TTL, epoch, and message state.
+   * 3. Enforce `canReadMail(actor, handle.accountId)` BEFORE scan.
+   * 4. Validate & sanitize `targetFilename` (blocking path traversal and dangerous extensions on BOTH names).
+   * 5. Verify source (size cap, declared size, SHA-256, magic-byte & MIME probe).
+   * 6. Check destination authorization (`canSaveToDrive`) BEFORE scan.
+   * 7. Scan attachment bytes.
+   * 8. Re-verify account epoch, handle validity, message state, `canReadMail`, and `canSaveToDrive` AFTER scan.
+   * 9. Commit independent Drive object using `probe.verifiedMimeType` and persist workspace-scoped SaveReceipt.
    */
   async saveAttachmentToDrive(input: SaveAttachmentInput): Promise<SaveReceipt> {
     assertNonEmptyId(input.operationId, 'operationId');
     assertNonEmptyId(input.destinationFolderId, 'destinationFolderId');
+    assertValidActor(input.actor);
 
-    const existingReceipt = this.receipts.getByOperationId(input.operationId);
+    const opKey = makeWorkspaceOperationKey(input.actor.workspaceId, input.operationId);
+    const fingerprint = computeSaveRequestFingerprint({
+      handleToken: input.handleToken,
+      destinationFolderId: input.destinationFolderId,
+      targetFilename: input.targetFilename ?? null,
+    });
+
+    const existingReceipt = this.receipts.getByWorkspaceOperation(
+      input.actor.workspaceId,
+      input.operationId,
+    );
     if (existingReceipt) {
+      if (existingReceipt.principalId !== input.actor.principalId) {
+        throw new MailProviderError(
+          'unauthorized',
+          'Actor is not authorized to replay another principal’s save operation',
+        );
+      }
+      if (existingReceipt.requestFingerprint !== fingerprint) {
+        throw new MailProviderError(
+          'idempotency_payload_mismatch',
+          `Operation "${input.operationId}" was already used with different request arguments`,
+        );
+      }
       return existingReceipt;
     }
 
-    const handle = this.requireValidHandle(input.handleToken);
+    // Per-(workspaceId, operationId) in-flight mutex eliminates concurrent TOCTOU races.
+    const inFlight = this.inFlightSaves.get(opKey);
+    if (inFlight) {
+      if (inFlight.principalId !== input.actor.principalId) {
+        throw new MailProviderError(
+          'unauthorized',
+          'Actor is not authorized to attach to another principal’s in-flight save operation',
+        );
+      }
+      if (inFlight.fingerprint !== fingerprint) {
+        throw new MailProviderError(
+          'idempotency_payload_mismatch',
+          `Operation "${input.operationId}" is already in-flight with different request arguments`,
+        );
+      }
+      return inFlight.promise;
+    }
+
+    const runPromise = this.executeSaveAttachmentToDrive(input, fingerprint);
+    this.inFlightSaves.set(opKey, {
+      principalId: input.actor.principalId,
+      fingerprint,
+      promise: runPromise,
+    });
+
+    try {
+      return await runPromise;
+    } finally {
+      this.inFlightSaves.delete(opKey);
+    }
+  }
+
+  private async executeSaveAttachmentToDrive(
+    input: SaveAttachmentInput,
+    requestFingerprint: string,
+  ): Promise<SaveReceipt> {
+    const handle = this.requireValidHandle(input.handleToken, input.actor);
     const accountEpoch = handle.accountEpoch;
+
+    const canReadBefore = await this.authorization.canReadMail(input.actor, handle.accountId);
+    if (!canReadBefore) {
+      throw new MailProviderError(
+        'unauthorized',
+        `Actor is not authorized to read mail account "${handle.accountId}"`,
+      );
+    }
+
     const attachment = this.attachments.get(handle.attachmentKey);
     const bytes = this.attachmentBytes.get(handle.attachmentKey);
     if (!attachment || !bytes) {
       throw new MailProviderError('attachment_not_found', 'Attachment payload not found');
     }
 
+    const rawTargetName = input.targetFilename ?? attachment.filename;
+
     const recordAbort = (
       code: MailErrorCode,
       message: string,
       partial: {
+        filename?: string;
         sha256?: string | null;
         mimeType?: string;
         verifiedAt?: string | null;
@@ -967,13 +1315,15 @@ export class ReadOnlyMailProvider {
       } = {},
     ): SaveReceipt => {
       return this.receipts.put({
-        receiptId: `rcpt_${randomUUID()}`,
+        receiptId: `rcpt_${generateUuid()}`,
         operationId: input.operationId,
+        requestFingerprint,
+        principalId: input.actor.principalId,
         status: partial.status ?? 'aborted',
         workspaceId: input.actor.workspaceId,
         destinationFolderId: input.destinationFolderId,
         driveObjectId: null,
-        filename: input.targetFilename ?? attachment.filename,
+        filename: partial.filename ?? rawTargetName,
         mimeType: partial.mimeType ?? attachment.declaredMimeType,
         sizeBytes: bytes.byteLength,
         sha256: partial.sha256 ?? null,
@@ -990,11 +1340,30 @@ export class ReadOnlyMailProvider {
       });
     };
 
-    // Up-front size ceiling (mirroring UploadSessionManager::assertWithinMaxBytes).
+    // Validate BOTH original attachment filename and caller-specified targetFilename.
+    const originalCheck = sanitizeTargetFilename(attachment.filename);
+    if (!originalCheck.valid) {
+      return recordAbort(
+        'source_verification_failed',
+        originalCheck.reason ?? 'Original attachment filename is unsafe',
+      );
+    }
+
+    const targetCheck = sanitizeTargetFilename(rawTargetName);
+    if (!targetCheck.valid) {
+      return recordAbort(
+        'invalid_filename',
+        targetCheck.reason ?? 'Target filename is invalid or uses a blocked extension',
+      );
+    }
+    const safeFilename = targetCheck.filename;
+
+    // Up-front size ceiling.
     if (bytes.byteLength > this.maxAttachmentBytes || attachment.sizeBytes > this.maxAttachmentBytes) {
       return recordAbort(
         'oversize_attachment',
         `Attachment exceeds maximum allowed size of ${this.maxAttachmentBytes} bytes`,
+        { filename: safeFilename },
       );
     }
 
@@ -1003,6 +1372,7 @@ export class ReadOnlyMailProvider {
       return recordAbort(
         'source_verification_failed',
         `Attachment byte length (${bytes.byteLength}) does not match declared size (${attachment.sizeBytes})`,
+        { filename: safeFilename },
       );
     }
 
@@ -1011,7 +1381,7 @@ export class ReadOnlyMailProvider {
       return recordAbort(
         'source_verification_failed',
         'Attachment SHA-256 digest does not match declared metadata',
-        { sha256 },
+        { filename: safeFilename, sha256 },
       );
     }
 
@@ -1019,18 +1389,29 @@ export class ReadOnlyMailProvider {
     if (probe.dangerousExecutable) {
       return recordAbort(
         'source_verification_failed',
-        probe.reason ?? 'Executable attachment is not allowed to be saved to Drive',
-        { sha256, mimeType: probe.sniffedMimeType },
+        probe.reason ?? 'Dangerous attachment is not allowed to be saved to Drive',
+        { filename: safeFilename, sha256, mimeType: probe.verifiedMimeType },
       );
     }
     if (probe.mimeMismatch) {
       return recordAbort(
         'source_verification_failed',
         probe.reason ?? 'Attachment MIME type does not match its content signature',
-        { sha256, mimeType: probe.sniffedMimeType },
+        { filename: safeFilename, sha256, mimeType: probe.verifiedMimeType },
       );
     }
 
+    // Also probe under target filename so renaming e.g. a benign file to .pdf with PNG bytes fails cleanly.
+    const targetProbe = probeAttachmentFormat(safeFilename, probe.verifiedMimeType, bytes);
+    if (targetProbe.dangerousExecutable || targetProbe.mimeMismatch) {
+      return recordAbort(
+        'source_verification_failed',
+        targetProbe.reason ?? 'Target filename extension conflicts with verified attachment content',
+        { filename: safeFilename, sha256, mimeType: probe.verifiedMimeType },
+      );
+    }
+
+    const verifiedMimeType = probe.verifiedMimeType;
     const verifiedAt = this.clock().toISOString();
 
     // Destination authorization BEFORE scan.
@@ -1042,7 +1423,7 @@ export class ReadOnlyMailProvider {
       return recordAbort(
         'destination_revoked',
         `Destination "${input.destinationFolderId}" is not authorized for write`,
-        { sha256, mimeType: probe.sniffedMimeType, verifiedAt },
+        { filename: safeFilename, sha256, mimeType: verifiedMimeType, verifiedAt },
       );
     }
 
@@ -1051,15 +1432,15 @@ export class ReadOnlyMailProvider {
     try {
       scanResult = await this.scanner.scan(new Uint8Array(bytes), {
         operationId: input.operationId,
-        filename: input.targetFilename ?? attachment.filename,
-        mimeType: probe.sniffedMimeType,
+        filename: safeFilename,
+        mimeType: verifiedMimeType,
         sha256,
       });
     } catch (error) {
       return recordAbort(
         'scan_rejected',
         error instanceof Error ? error.message : 'Attachment scan failed',
-        { sha256, mimeType: probe.sniffedMimeType, verifiedAt, status: 'failed' },
+        { filename: safeFilename, sha256, mimeType: verifiedMimeType, verifiedAt, status: 'failed' },
       );
     }
 
@@ -1067,29 +1448,35 @@ export class ReadOnlyMailProvider {
       return recordAbort(
         'scan_rejected',
         scanResult.reason ?? `Attachment scan returned "${scanResult.status}"`,
-        { sha256, mimeType: probe.sniffedMimeType, verifiedAt },
+        { filename: safeFilename, sha256, mimeType: verifiedMimeType, verifiedAt },
       );
     }
 
     const scannedAt = this.clock().toISOString();
 
-    // Re-check account epoch, handle status, message state AFTER async scan.
+    // Re-check account epoch, handle status, message state, and BOTH authorizations AFTER async scan.
     const currentAccount = this.accounts.get(handle.accountId);
     if (!currentAccount || currentAccount.status !== 'active' || currentAccount.epoch !== accountEpoch) {
       this.revokeHandleInternal(handle.token, 'account_disconnected');
       return recordAbort(
         'account_revoked',
         'Mail account was disconnected during transfer; handle destroyed and Drive object was not created',
-        { sha256, mimeType: probe.sniffedMimeType, verifiedAt, scannedAt },
+        { filename: safeFilename, sha256, mimeType: verifiedMimeType, verifiedAt, scannedAt },
       );
     }
 
     const freshHandle = this.handles.get(handle.token);
-    if (!freshHandle || freshHandle.revokedAt !== null || this.isExpired(freshHandle)) {
+    if (
+      !freshHandle ||
+      freshHandle.revokedAt !== null ||
+      this.isExpired(freshHandle) ||
+      freshHandle.principalId !== input.actor.principalId ||
+      freshHandle.workspaceId !== input.actor.workspaceId
+    ) {
       return recordAbort(
         'handle_revoked',
         'Attachment handle was revoked or expired during transfer',
-        { sha256, mimeType: probe.sniffedMimeType, verifiedAt, scannedAt },
+        { filename: safeFilename, sha256, mimeType: verifiedMimeType, verifiedAt, scannedAt },
       );
     }
 
@@ -1098,11 +1485,19 @@ export class ReadOnlyMailProvider {
       return recordAbort(
         'message_deleted',
         'Source message was deleted during transfer',
-        { sha256, mimeType: probe.sniffedMimeType, verifiedAt, scannedAt },
+        { filename: safeFilename, sha256, mimeType: verifiedMimeType, verifiedAt, scannedAt },
       );
     }
 
-    // Fresh destination authorization re-check right before commit.
+    const canReadAfter = await this.authorization.canReadMail(input.actor, handle.accountId);
+    if (!canReadAfter) {
+      return recordAbort(
+        'unauthorized',
+        'Mail read authorization was revoked before commit',
+        { filename: safeFilename, sha256, mimeType: verifiedMimeType, verifiedAt, scannedAt },
+      );
+    }
+
     const authorizedBeforeCommit = await this.authorization.canSaveToDrive(
       input.actor,
       input.destinationFolderId,
@@ -1111,19 +1506,19 @@ export class ReadOnlyMailProvider {
       return recordAbort(
         'destination_revoked',
         `Destination "${input.destinationFolderId}" permission was revoked before commit`,
-        { sha256, mimeType: probe.sniffedMimeType, verifiedAt, scannedAt },
+        { filename: safeFilename, sha256, mimeType: verifiedMimeType, verifiedAt, scannedAt },
       );
     }
 
-    // Commit independent Drive object.
+    // Commit independent Drive object with verified canonical MIME (never raw untrusted declaredMimeType).
     let commitResult: { driveObjectId: string; committedAt: string };
     try {
       commitResult = await this.driveSave.commit({
         operationId: input.operationId,
         workspaceId: input.actor.workspaceId,
         destinationFolderId: input.destinationFolderId,
-        name: input.targetFilename ?? attachment.filename,
-        mimeType: attachment.declaredMimeType,
+        name: safeFilename,
+        mimeType: verifiedMimeType,
         sizeBytes: bytes.byteLength,
         sha256,
         bytes: new Uint8Array(bytes),
@@ -1132,19 +1527,28 @@ export class ReadOnlyMailProvider {
       return recordAbort(
         'commit_failed',
         error instanceof Error ? error.message : 'Drive commit failed',
-        { sha256, mimeType: attachment.declaredMimeType, verifiedAt, scannedAt, status: 'failed' },
+        {
+          filename: safeFilename,
+          sha256,
+          mimeType: verifiedMimeType,
+          verifiedAt,
+          scannedAt,
+          status: 'failed',
+        },
       );
     }
 
     return this.receipts.put({
-      receiptId: `rcpt_${randomUUID()}`,
+      receiptId: `rcpt_${generateUuid()}`,
       operationId: input.operationId,
+      requestFingerprint,
+      principalId: input.actor.principalId,
       status: 'committed',
       workspaceId: input.actor.workspaceId,
       destinationFolderId: input.destinationFolderId,
       driveObjectId: commitResult.driveObjectId,
-      filename: input.targetFilename ?? attachment.filename,
-      mimeType: attachment.declaredMimeType,
+      filename: safeFilename,
+      mimeType: verifiedMimeType,
       sizeBytes: bytes.byteLength,
       sha256,
       sourceAccountId: handle.accountId,
@@ -1161,19 +1565,29 @@ export class ReadOnlyMailProvider {
   }
 
   /**
-   * Verify the status of a previously saved Drive copy even after message deletion
-   * or mail account disconnect.
+   * Verify the status of a previously saved Drive copy scoped strictly to workspace & actor.
+   * Works even after message deletion or mail account disconnect.
    */
-  async verifySavedCopyStatus(receiptId: string): Promise<SavedCopyStatus | null> {
+  async verifySavedCopyStatus(
+    receiptId: string,
+    actor: MailProviderActor,
+  ): Promise<SavedCopyStatus | null> {
+    assertValidActor(actor);
     const receipt = this.receipts.getById(receiptId);
-    if (!receipt) {
+    if (!receipt || receipt.workspaceId !== actor.workspaceId) {
       return null;
+    }
+    if (receipt.principalId !== actor.principalId) {
+      throw new MailProviderError(
+        'unauthorized',
+        'Actor is not authorized to inspect another principal’s save receipt',
+      );
     }
 
     let driveObject: Omit<DriveObjectRecord, 'bytes'> | null = null;
     if (receipt.driveObjectId) {
       const found = await this.driveSave.getObject(receipt.driveObjectId);
-      if (found) {
+      if (found && found.workspaceId === actor.workspaceId) {
         const { bytes: _omitted, ...metadata } = found;
         driveObject = metadata;
       }
@@ -1193,13 +1607,22 @@ export class ReadOnlyMailProvider {
 
   /**
    * Delete a message from the mail provider state only.
-   * Invalidates unconsumed temporary handles for that message,
-   * but NEVER deletes explicitly saved Drive objects or their receipts.
+   * Requires actor authorization, invalidates unconsumed temporary handles for that message,
+   * and NEVER deletes explicitly saved Drive objects or their receipts.
    */
-  deleteMessage(messageKey: string): boolean {
+  async deleteMessage(messageKey: string, actor: MailProviderActor): Promise<boolean> {
+    assertValidActor(actor);
     const message = this.messages.get(messageKey);
     if (!message) {
       return false;
+    }
+    this.requireActiveAccount(message.accountId);
+    const canRead = await this.authorization.canReadMail(actor, message.accountId);
+    if (!canRead) {
+      throw new MailProviderError(
+        'unauthorized',
+        `Actor is not authorized to delete message "${messageKey}"`,
+      );
     }
     message.deletedInProvider = true;
     for (const handle of this.handles.values()) {
@@ -1212,16 +1635,30 @@ export class ReadOnlyMailProvider {
 
   /**
    * Disconnect and revoke a mail account.
-   * Increments epoch, destroys ALL temporary attachment handles for the account,
+   * Requires actor authorization, increments monotonic epoch, destroys ALL temporary handles,
+   * purges local cached mailboxes/folders/cursors/threads/messages/attachments/bytes for the account,
    * and leaves all previously confirmed Drive objects and SaveReceipts intact.
    */
-  disconnectAccount(accountId: string): { destroyedHandles: number } {
+  async disconnectAccount(
+    accountId: string,
+    actor: MailProviderActor,
+  ): Promise<{ destroyedHandles: number; purgedMessages: number; purgedAttachments: number }> {
+    assertValidActor(actor);
     const account = this.accounts.get(accountId);
     if (!account) {
       throw new MailProviderError('account_not_found', `Mail account "${accountId}" not found`);
     }
+    const canRead = await this.authorization.canReadMail(actor, account.id);
+    if (!canRead) {
+      throw new MailProviderError(
+        'unauthorized',
+        `Actor is not authorized to disconnect mail account "${accountId}"`,
+      );
+    }
+
     account.status = 'revoked';
     account.epoch += 1;
+    this.highestEpochs.set(accountId, Math.max(this.highestEpochs.get(accountId) ?? 0, account.epoch));
     account.revokedAt = this.clock().toISOString();
 
     let destroyedHandles = 0;
@@ -1231,7 +1668,56 @@ export class ReadOnlyMailProvider {
         destroyedHandles++;
       }
     }
-    return { destroyedHandles };
+
+    for (const [key, mbx] of this.mailboxes.entries()) {
+      if (mbx.accountId === accountId) {
+        this.mailboxes.delete(key);
+        this.cursors.delete(key);
+      }
+    }
+    for (const [key, fld] of this.folders.entries()) {
+      if (fld.accountId === accountId) {
+        this.folders.delete(key);
+      }
+    }
+    for (const [key, thr] of this.threads.entries()) {
+      if (thr.accountId === accountId) {
+        this.threads.delete(key);
+      }
+    }
+
+    let purgedMessages = 0;
+    for (const [key, msg] of this.messages.entries()) {
+      if (msg.accountId === accountId) {
+        this.messages.delete(key);
+        purgedMessages++;
+      }
+    }
+
+    let purgedAttachments = 0;
+    for (const [key, att] of this.attachments.entries()) {
+      if (att.accountId === accountId) {
+        this.attachments.delete(key);
+        this.attachmentBytes.delete(key);
+        purgedAttachments++;
+      }
+    }
+
+    return { destroyedHandles, purgedMessages, purgedAttachments };
+  }
+
+  /**
+   * Sweep expired and revoked temporary attachment handles from memory.
+   */
+  sweepExpiredHandles(): number {
+    let swept = 0;
+    for (const [token, handle] of this.handles.entries()) {
+      if (handle.revokedAt !== null || this.isExpired(handle)) {
+        this.handles.delete(token);
+        swept++;
+      }
+    }
+    return swept;
   }
 
   /**
@@ -1246,6 +1732,10 @@ export class ReadOnlyMailProvider {
       if (account.status === 'active') {
         account.status = 'revoked';
         account.epoch += 1;
+        this.highestEpochs.set(
+          account.id,
+          Math.max(this.highestEpochs.get(account.id) ?? 0, account.epoch),
+        );
         account.revokedAt = this.clock().toISOString();
         revokedAccounts++;
       }
@@ -1269,9 +1759,42 @@ export class ReadOnlyMailProvider {
     return { revokedAccounts, destroyedHandles };
   }
 
-  getHandle(handleToken: string): AttachmentHandle | null {
+  async getHandle(handleToken: string, actor: MailProviderActor): Promise<AttachmentHandle | null> {
+    assertValidActor(actor);
     const handle = this.handles.get(handleToken);
-    return handle ? { ...handle } : null;
+    if (!handle) {
+      return null;
+    }
+    if (handle.workspaceId !== actor.workspaceId || handle.principalId !== actor.principalId) {
+      throw new MailProviderError(
+        'unauthorized',
+        'Actor is not authorized to inspect this attachment handle',
+      );
+    }
+    const canRead = await this.authorization.canReadMail(actor, handle.accountId);
+    if (!canRead) {
+      throw new MailProviderError(
+        'unauthorized',
+        `Actor is not authorized to read mail account "${handle.accountId}"`,
+      );
+    }
+    return { ...handle };
+  }
+
+  private validateTtl(ttlSeconds: number): number {
+    if (
+      typeof ttlSeconds !== 'number' ||
+      !Number.isFinite(ttlSeconds) ||
+      !Number.isInteger(ttlSeconds) ||
+      ttlSeconds < 1 ||
+      ttlSeconds > this.maxHandleTtlSeconds
+    ) {
+      throw new MailProviderError(
+        'invalid_ttl',
+        `Handle TTL must be a finite integer between 1 and ${this.maxHandleTtlSeconds} seconds`,
+      );
+    }
+    return ttlSeconds;
   }
 
   private requireActiveAccount(accountId: string): MailAccount {
@@ -1280,7 +1803,10 @@ export class ReadOnlyMailProvider {
       throw new MailProviderError('account_not_found', `Mail account "${accountId}" not found`);
     }
     if (account.status !== 'active') {
-      throw new MailProviderError('account_revoked', `Mail account "${accountId}" has been disconnected`);
+      throw new MailProviderError(
+        'account_revoked',
+        `Mail account "${accountId}" has been disconnected`,
+      );
     }
     return account;
   }
@@ -1288,15 +1814,24 @@ export class ReadOnlyMailProvider {
   private requireActiveAccountEpoch(accountId: string, expectedEpoch: number): MailAccount {
     const account = this.requireActiveAccount(accountId);
     if (account.epoch !== expectedEpoch) {
-      throw new MailProviderError('account_revoked', `Mail account "${accountId}" epoch changed`);
+      throw new MailProviderError(
+        'account_revoked',
+        `Mail account "${accountId}" epoch changed`,
+      );
     }
     return account;
   }
 
-  private requireValidHandle(handleToken: string): AttachmentHandle {
+  private requireValidHandle(handleToken: string, actor: MailProviderActor): AttachmentHandle {
     const handle = this.handles.get(handleToken);
     if (!handle) {
       throw new MailProviderError('handle_invalid', 'Attachment handle does not exist');
+    }
+    if (handle.workspaceId !== actor.workspaceId || handle.principalId !== actor.principalId) {
+      throw new MailProviderError(
+        'unauthorized',
+        'Attachment handle is bound to a different actor or workspace',
+      );
     }
     if (handle.revokedAt !== null) {
       throw new MailProviderError(

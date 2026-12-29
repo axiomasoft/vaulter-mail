@@ -1,20 +1,39 @@
 {
   "name": "vaulter-mail",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
+  "license": "proprietary",
   "type": "module",
-  "description": "Read-only standalone mail application module for Vaulter Office (EX03)",
+  "description": "Vaulter Mail — enterprise mail reader, RFC 5322/MIME .eml engine, Attachment-to-Drive receipts, and opt-in drafts for Vaulter Office.",
   "engines": {
-    "node": ">=22.6.0"
+    "node": ">=26.13.1"
   },
+  "workspaces": [
+    "packages/runtime",
+    "packages/vue"
+  ],
   "exports": {
     ".": "./packages/runtime/src/index.ts",
     "./runtime": "./packages/runtime/src/index.ts",
     "./vue": "./packages/vue/src/index.ts",
-    "./manifest": "./contracts/host/v1/module.json"
+    "./manifest": "./contracts/host/v1/module.json",
+    "./capabilities": "./contracts/v1/capabilities.json"
   },
   "scripts": {
-    "test": "node --test",
-    "test:contract": "node tests/consumer/host-contract.mjs"
+    "typecheck": "npm run typecheck --workspace @vaulter/mail-runtime && npm run typecheck --workspace @vaulter/mail-vue && tsc --noEmit",
+    "test": "vitest run",
+    "test:contract": "node tests/consumer/host-contract.mjs",
+    "build": "npm run build --workspace @vaulter/mail-runtime && npm run build --workspace @vaulter/mail-vue"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.4",
+    "@vue/test-utils": "^2.4.6",
+    "happy-dom": "^20.10.6",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vite-plugin-dts": "^4.5.4",
+    "vitest": "^4.1.10",
+    "vue": "^3.5.13",
+    "vue-tsc": "^2.2.10"
   }
 }
